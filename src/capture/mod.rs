@@ -115,7 +115,7 @@ impl EventSink {
     }
 
     pub fn send(&self, event: Event) {
-        if self.tx.send(event).is_ok() {
+        if self.tx.send(event).is_ok() && self.hwnd != 0 {
             let hwnd = HWND(self.hwnd as *mut _);
             let _ = unsafe { PostMessageW(Some(hwnd), crate::ipc::WM_QR_EVENT, WPARAM(0), LPARAM(0)) };
         }
@@ -147,6 +147,9 @@ pub struct Shared {
     failed: AtomicBool,
     /// Updated every trip around the video loop. The service watchdog reads it.
     heartbeat_ms: AtomicU64,
+    video_frames: AtomicU64,
+    converted_frames: AtomicU64,
+    capture_refreshes: AtomicU64,
     events: EventSink,
     generation: u64,
     clock: clock::Clock,
@@ -309,6 +312,7 @@ impl Shared {
         if let Some(buffer) = lock(&self.buffer).as_mut() {
             buffer.push_video(packet.clone());
         }
+        self.video_frames.fetch_add(1, Ordering::Relaxed);
         let mut recorder = lock(&self.recorder);
         match &*recorder {
             Recorder::Starting(path) if packet.key => {
@@ -348,6 +352,7 @@ pub struct CaptureInfo {
     pub codec: Codec,
     pub encoder: String,
     pub audio: bool,
+    pub hardware: bool,
 }
 
 pub struct Pipeline {
@@ -366,6 +371,7 @@ impl Pipeline {
         events: EventSink,
         generation: u64,
         preserved: Option<&PreservedReplay>,
+        restart_reason: Option<&'static str>,
     ) -> Result<Pipeline, String> {
         let _gate = lock(&PIPELINE_GATE);
         mf::startup();
@@ -408,6 +414,9 @@ impl Pipeline {
             await_key: AtomicBool::new(carried),
             failed: AtomicBool::new(false),
             heartbeat_ms: AtomicU64::new(safety::now_ms()),
+            video_frames: AtomicU64::new(0),
+            converted_frames: AtomicU64::new(0),
+            capture_refreshes: AtomicU64::new(0),
             events,
             generation,
             clock,
@@ -418,7 +427,8 @@ impl Pipeline {
             unsaved: Mutex::new(preserved.map(|p| p.unsaved.clone()).unwrap_or_default()),
         });
         let stop = Arc::new(AtomicBool::new(false));
-        let (video_thread, video) = video::spawn(config.video.clone(), clock, shared.clone(), stop.clone())?;
+        let (video_thread, video) =
+            video::spawn(config.video.clone(), clock, shared.clone(), stop.clone(), restart_reason)?;
         let mut threads = vec![video_thread];
         let mut audio = false;
         if audio_active {
@@ -437,10 +447,37 @@ impl Pipeline {
                 Err(err) => log::error!("recording without audio: {err}"),
             }
         }
-        let info =
-            CaptureInfo { width: video.width, height: video.height, codec: video.codec, encoder: video.encoder, audio };
+        let info = CaptureInfo {
+            width: video.width,
+            height: video.height,
+            codec: video.codec,
+            encoder: video.encoder,
+            audio,
+            hardware: video.hardware,
+        };
         shared.flush_unsaved();
         Ok(Pipeline { shared, stop, threads, info })
+    }
+
+    /// The service and the restart soak both use this stop, preserve, and start sequence.
+    pub fn restart(
+        previous: Option<Pipeline>,
+        preserved: &mut Option<PreservedReplay>,
+        config: &Config,
+        buffer_seconds: u32,
+        events: EventSink,
+        generation: u64,
+        reason: &'static str,
+    ) -> Result<Pipeline, String> {
+        if let Some(previous) = previous {
+            *preserved = previous.stop_and_take();
+            if let Some(replay) = preserved.as_ref() {
+                log::info!("kept {:.1}s of replay buffer across the capture restart", replay.seconds());
+            }
+        }
+        let pipeline = Self::start(config, Some(buffer_seconds), events, generation, preserved.as_ref(), Some(reason))?;
+        *preserved = None;
+        Ok(pipeline)
     }
 
     pub fn set_audio_devices(&self, devices: &AudioDevices) {

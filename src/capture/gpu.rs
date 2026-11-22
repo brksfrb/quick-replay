@@ -11,7 +11,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter3, IDXGIDevice, IDXGIDevice3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+};
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 
@@ -26,6 +28,7 @@ pub struct Gpu {
     pub luid: LUID,
     pub manager: IMFDXGIDeviceManager,
     pub winrt: IDirect3DDevice,
+    adapter: Option<IDXGIAdapter3>,
 }
 
 impl Gpu {
@@ -48,6 +51,7 @@ impl Gpu {
             luid: self.luid,
             manager: self.manager.clone(),
             winrt: self.winrt.clone(),
+            adapter: self.adapter.clone(),
         }
     }
 
@@ -74,7 +78,9 @@ impl Gpu {
         let _ = unsafe { device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true) };
 
         let dxgi: IDXGIDevice = device.cast()?;
-        let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
+        let adapter = unsafe { dxgi.GetAdapter()? };
+        let luid = unsafe { adapter.GetDesc()?.AdapterLuid };
+        let adapter = adapter.cast().ok();
 
         let mut token = 0u32;
         let mut manager = None;
@@ -83,7 +89,38 @@ impl Gpu {
         unsafe { manager.ResetDevice(&device, token)? };
 
         let winrt = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        Ok(Gpu { device, context, luid, manager, winrt })
+        Ok(Gpu { device, context, luid, manager, winrt, adapter })
+    }
+
+    pub fn local_vram(&self) -> windows::core::Result<u64> {
+        let adapter = self
+            .adapter
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)? };
+        Ok(info.CurrentUsage)
+    }
+
+    pub fn log_restart_vram(&self, reason: impl std::fmt::Display) {
+        static RESTARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = RESTARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        match self.local_vram() {
+            Ok(bytes) => {
+                log::info!("vram: {:.1} MB dedicated (restart #{n}, reason {reason})", crate::safety::vram_mb(bytes))
+            }
+            Err(err) => log::debug!("vram unavailable (restart #{n}, reason {reason}): {err}"),
+        }
+    }
+
+    /// The shared device survives capture shutdown. Call after all capture resources
+    /// drop so the runtime and driver can discard deferred objects and cached allocations.
+    /// Capture copies and blits pass their resources directly and leave no pipeline bindings.
+    pub fn reclaim_capture_memory(&self) {
+        self.flush();
+        if let Ok(dxgi) = self.device.cast::<IDXGIDevice3>() {
+            unsafe { dxgi.Trim() };
+        }
     }
 
     /// Submits queued GPU work so the device isn't destroyed with commands still in flight.

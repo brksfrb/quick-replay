@@ -379,18 +379,24 @@ impl Service {
         self.buffer_enabled.then(|| self.config.replay.buffer_seconds())
     }
 
-    fn start_pipeline(&mut self) -> bool {
+    fn start_pipeline(&mut self, restart_reason: Option<&'static str>) -> bool {
         if self.pipeline.is_some() {
             return true;
         }
         self.pipeline_generation += 1;
-        match Pipeline::start(
+        let result = Pipeline::start(
             &self.config,
             self.buffer_seconds(),
             self.events.clone(),
             self.pipeline_generation,
             self.preserved.as_ref(),
-        ) {
+            restart_reason,
+        );
+        self.accept_pipeline(result)
+    }
+
+    fn accept_pipeline(&mut self, result: Result<Pipeline, String>) -> bool {
+        match result {
             Ok(pipeline) => {
                 let i = &pipeline.info;
                 log::info!("capturing {}x{} {:?} via {} (audio: {})", i.width, i.height, i.codec, i.encoder, i.audio);
@@ -425,7 +431,7 @@ impl Service {
         self.pipeline_started = None;
     }
 
-    fn restart_pipeline(&mut self) {
+    fn restart_pipeline(&mut self, reason: &'static str) {
         if self.recording_since.is_some() {
             self.restart_after_recording = true;
             return;
@@ -443,10 +449,21 @@ impl Service {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_RESUME);
             }
-            self.stop_pipeline();
-            if self.buffer_enabled {
-                self.start_pipeline();
+            if let Some(seconds) = self.buffer_seconds() {
+                self.pipeline_started = None;
+                self.pipeline_generation += 1;
+                let result = Pipeline::restart(
+                    self.pipeline.take(),
+                    &mut self.preserved,
+                    &self.config,
+                    seconds,
+                    self.events.clone(),
+                    self.pipeline_generation,
+                    reason,
+                );
+                self.accept_pipeline(result);
             } else {
+                self.stop_pipeline();
                 self.preserved = None;
             }
             if !self.restart_again {
@@ -527,13 +544,13 @@ impl Service {
                 let restart = self.buffer_enabled;
                 self.restart_after_recording = false;
                 if restart {
-                    self.restart_pipeline();
+                    self.restart_pipeline("recording finished");
                 } else {
                     self.stop_pipeline();
                 }
             }
         } else {
-            if !self.start_pipeline() {
+            if !self.start_pipeline(None) {
                 return;
             }
             let path = files::new_video_path(&self.config, "Recording");
@@ -556,7 +573,7 @@ impl Service {
         self.buffer_enabled = !self.buffer_enabled;
         match &self.pipeline {
             Some(pipeline) if self.recording_since.is_some() => pipeline.set_buffer_seconds(self.buffer_seconds()),
-            _ => self.restart_pipeline(),
+            _ => self.restart_pipeline("replay buffer toggled"),
         }
         let state = if self.buffer_enabled { "on" } else { "off" };
         self.notify(Glyph::Check, &format!("Replay buffer {state}"), "");
@@ -669,7 +686,7 @@ impl Service {
             pipeline.set_audio_devices(&self.config.audio.devices);
         }
         if capture_changed {
-            self.restart_pipeline();
+            self.restart_pipeline("capture settings changed");
         } else if let Some(pipeline) = &self.pipeline {
             pipeline.set_buffer_seconds(self.buffer_seconds());
         }
@@ -738,7 +755,7 @@ impl Service {
                                 "The screen capture was lost; what was recorded is saved",
                             );
                         }
-                        self.restart_pipeline();
+                        self.restart_pipeline("capture stale");
                         self.update_tray();
                     }
                 }
@@ -777,7 +794,7 @@ impl Service {
                     let _ = KillTimer(Some(self.hwnd), TIMER_RESTART);
                 }
                 if self.pipeline.is_none() && self.buffer_enabled {
-                    self.start_pipeline();
+                    self.start_pipeline(Some("capture failure retry"));
                 }
                 self.update_tray();
             }
@@ -790,7 +807,7 @@ impl Service {
                     // A failure retry (or another restart) already built a capture after this wake.
                     log::info!("screen capture already restarted after this wake");
                 } else if self.recording_since.is_none() {
-                    self.restart_pipeline();
+                    self.restart_pipeline("wake or unlock");
                 }
             }
             TIMER_UPDATE => {
@@ -839,7 +856,7 @@ impl Service {
                 "The encoder stopped responding; what was recorded is saved",
             );
         }
-        self.restart_pipeline();
+        self.restart_pipeline("watchdog");
         self.update_tray();
     }
 
@@ -1238,7 +1255,7 @@ pub fn run(mode: StartMode) {
         if let Some(s) = cell.borrow_mut().as_mut() {
             s.register_hotkeys();
             if s.buffer_enabled {
-                s.start_pipeline();
+                s.start_pipeline(None);
             }
             s.update_tray();
             let recovered = files::recover_interrupted(&paths::video_dir(&s.config));

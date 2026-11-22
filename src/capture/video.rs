@@ -63,6 +63,7 @@ pub struct VideoInfo {
     pub height: u32,
     pub codec: Codec,
     pub encoder: String,
+    pub hardware: bool,
 }
 
 struct Timer(HANDLE);
@@ -178,17 +179,21 @@ impl Source {
 /// one can't be created, the source stays a released duplication (`is_closed`), which the caller
 /// keeps reopening with backoff instead of falling back to WGC. Everything else opens the new
 /// session first and keeps the old one when that fails.
-fn reopen(s: &mut State, backend: Backend) -> Result<(), String> {
+fn reopen(s: &mut State, backend: Backend, reason: impl std::fmt::Display) -> Result<(), String> {
     let (old_w, old_h) = s.capture.size();
     match (reopen_order(s.capture.backend(), backend), &mut s.capture) {
-        (ReopenOrder::ReleaseOldFirst, Source::Duplication(dd)) => dd.restart(&s.gpu).map_err(|e| e.to_string())?,
+        (ReopenOrder::ReleaseOldFirst, Source::Duplication(dd)) => dd.restart(s.gpu).map_err(|e| e.to_string())?,
         _ => {
-            let fresh = Source::open(&s.gpu, backend, s.monitor, s.cursor, s.fps).map_err(|e| e.to_string())?;
+            let fresh = Source::open(s.gpu, backend, s.monitor, s.cursor, s.fps).map_err(|e| e.to_string())?;
             // Stop the old session's callback before its objects are freed.
             s.capture.shutdown();
             s.capture = fresh;
         }
     }
+    // The encoder and converter are still live. Flush deferred release of the old source
+    // without resetting the shared context or trimming the running pipeline's caches.
+    s.gpu.flush();
+    s.gpu.log_restart_vram(reason);
     let (new_w, new_h) = s.capture.size();
     if (old_w, old_h) != (new_w, new_h) {
         log::info!(
@@ -236,8 +241,8 @@ fn front_window(monitor: isize, opengl_cache: &mut (isize, bool)) -> Front {
     Front { hwnd, fullscreen, opengl }
 }
 
-struct State {
-    gpu: Gpu,
+struct State<'a> {
+    gpu: &'a Gpu,
     capture: Source,
     converter: Converter,
     encoder: VideoEncoder,
@@ -255,10 +260,10 @@ struct State {
     recovery: VecDeque<encoder::HeldInput>,
 }
 
-impl Drop for State {
+impl Drop for State<'_> {
     fn drop(&mut self) {
         // Encoder worker first (it holds DXGI textures and the device manager), then the capture
-        // callback, and only then — when the fields below drop — the device itself.
+        // callback. The video thread reclaims D3D memory after all these fields drop.
         // run() publishes this drain before returning. Frames still here have no parser left.
         let drained = self.encoder.shutdown();
         if !drained.is_empty() {
@@ -269,19 +274,17 @@ impl Drop for State {
             );
         }
         self.capture.shutdown();
-        self.gpu.flush();
     }
 }
 
-fn init(settings: &config::Video) -> Result<State, String> {
+fn init<'a>(gpu: &'a Gpu, settings: &config::Video) -> Result<State<'a>, String> {
     let monitor = crate::win::monitors::find(&settings.monitor).ok_or("no monitor found")?;
-    let gpu = Gpu::session().map_err(|e| format!("Direct3D 11 is unavailable: {e}"))?;
     let fps = settings.fps.clamp(10, 240);
-    let capture = Source::open(&gpu, Backend::Wgc, monitor.handle, settings.capture_cursor, fps)
+    let capture = Source::open(gpu, Backend::Wgc, monitor.handle, settings.capture_cursor, fps)
         .map_err(|e| format!("screen capture failed to start: {e}"))?;
     let (src_w, src_h) = capture.size();
     let (width, height) = settings.output_size(src_w, src_h);
-    let converter = Converter::new(&gpu, width, height, fps, settings.quality == config::Quality::Low)
+    let converter = Converter::new(gpu, width, height, fps, settings.quality == config::Quality::Low)
         .map_err(|e| format!("color conversion unavailable: {e}"))?;
     let encoder_settings = encoder::Settings {
         codec: settings.encoding_codec(),
@@ -294,7 +297,7 @@ fn init(settings: &config::Video) -> Result<State, String> {
     };
     let bitrate_kbps = encoder_settings.bitrate_kbps;
     let fast_preset = encoder_settings.fast_preset;
-    let encoder = VideoEncoder::new(&gpu, &encoder_settings)?;
+    let encoder = VideoEncoder::new(gpu, &encoder_settings)?;
     let windowed_cap = settings.full_rate_only_fullscreen && i64::from(fps) > WINDOWED_FPS;
     Ok(State {
         gpu,
@@ -337,7 +340,7 @@ fn replace_stalled_encoder(
         if let Some(frame) = current {
             let already = unacknowledged.iter().chain(queued.iter()).any(|held| held.time == current_time);
             if !already {
-                if let Ok(texture) = encoder::snapshot_texture(&s.gpu, frame) {
+                if let Ok(texture) = encoder::snapshot_texture(s.gpu, frame) {
                     queued.push_back(encoder::HeldInput {
                         texture: Some(texture),
                         time: current_time,
@@ -387,7 +390,7 @@ fn flush_recovery(s: &mut State, shared: &Shared, parser: &mut LiveParser, curre
         }
         let width = s.width;
         let height = s.height;
-        let replay = replay_held(&mut s.encoder, &s.gpu, &mut s.recovery, &mut |encoder, frames| {
+        let replay = replay_held(&mut s.encoder, s.gpu, &mut s.recovery, &mut |encoder, frames| {
             publish_frames(encoder, width, height, shared, parser, frames)
         });
         match replay {
@@ -467,7 +470,7 @@ fn open_replacement(s: &mut State, force_software: bool) -> Result<(), String> {
         fast_preset: s.fast_preset,
         allow_hardware: !force_software && !encoder::prefer_software(),
     };
-    s.encoder = VideoEncoder::new(&s.gpu, &settings)?;
+    s.encoder = VideoEncoder::new(s.gpu, &settings)?;
     Ok(())
 }
 
@@ -565,27 +568,42 @@ pub fn spawn(
     clock: Clock,
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
+    restart_reason: Option<&'static str>,
 ) -> Result<(JoinHandle<()>, VideoInfo), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("video".into())
         .spawn(move || {
             let _com = ComGuard::mta();
-            let state = match init(&settings) {
+            let gpu = match Gpu::session() {
+                Ok(gpu) => gpu,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("Direct3D 11 is unavailable: {err}")));
+                    return;
+                }
+            };
+            let state = match init(&gpu, &settings) {
                 Ok(state) => state,
                 Err(err) => {
+                    gpu.reclaim_capture_memory();
                     let _ = ready_tx.send(Err(err));
                     return;
                 }
             };
+            if let Some(reason) = restart_reason {
+                gpu.log_restart_vram(reason);
+            }
             let info = VideoInfo {
                 width: state.width,
                 height: state.height,
                 codec: state.encoder.codec,
                 encoder: state.encoder.name.clone(),
+                hardware: state.encoder.is_hardware(),
             };
             let _ = ready_tx.send(Ok(info));
-            match run(state, clock, &shared, &stop) {
+            let result = run(state, clock, &shared, &stop);
+            gpu.reclaim_capture_memory();
+            match result {
                 Ok(()) => {}
                 Err(err) if err == STALE => {
                     log::warn!("screen capture stopped delivering real pictures, restarting it");
@@ -764,7 +782,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                         log::warn!("screen capture closed again right after reopening");
                         return Err("the captured monitor was disconnected".into());
                     }
-                    if let Err(err) = reopen(&mut s, Backend::Wgc) {
+                    if let Err(err) = reopen(&mut s, Backend::Wgc, "capture closed by Windows") {
                         log::warn!("screen capture closed and could not be reopened: {err}");
                         return Err("the captured monitor was disconnected".into());
                     }
@@ -784,7 +802,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                         log_recovery(note, cause.as_deref());
                     }
                     if step.try_now {
-                        match reopen(&mut s, Backend::Duplication) {
+                        match reopen(&mut s, Backend::Duplication, "desktop duplication lost") {
                             Ok(()) => {
                                 if let Some(note) = recovery.reopened(target) {
                                     log_recovery(note, None);
@@ -810,7 +828,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
             if !stop.load(Ordering::Relaxed) && shared.take_capture_refresh() {
                 let backend = s.capture.backend();
                 if external_refresh_needed(backend) {
-                    match reopen(&mut s, backend) {
+                    match reopen(&mut s, backend, "requested capture refresh") {
                         Ok(()) => {
                             black_since = None;
                             pending_key = true;
@@ -819,6 +837,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                                 true,
                                 target,
                             );
+                            shared.capture_refreshes.fetch_add(1, Ordering::Release);
                             log::info!("screen capture session refreshed ({backend:?})");
                         }
                         Err(err) => log::warn!("couldn't refresh the screen capture: {err}"),
@@ -840,7 +859,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                         Action::Refresh(reason) => (s.capture.backend(), reason),
                     };
                     let from = s.capture.backend();
-                    match reopen(&mut s, backend) {
+                    match reopen(&mut s, backend, reason) {
                         Ok(()) => {
                             log::info!("screen capture {from:?} -> {backend:?} ({reason}; front window {front:?})");
                             watch.applied(action, true, target);
@@ -859,7 +878,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                 }
             }
 
-            let change = s.capture.poll(&s.gpu).map_err(|e| format!("capture failed: {e}"))?;
+            let change = s.capture.poll(s.gpu).map_err(|e| format!("capture failed: {e}"))?;
             if change.is_some() {
                 watch.frame_arrived(target);
             }
@@ -878,8 +897,9 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
             let wanted = dirty || refresh_due || pending_key;
             if wanted && s.capture.has_frame() {
                 // Convert only frames that will actually be encoded.
-                let (gpu, converter) = (&s.gpu, &mut s.converter);
-                s.capture
+                let (gpu, converter) = (s.gpu, &mut s.converter);
+                let converted = s
+                    .capture
                     .take_frame(|texture, w, h| {
                         current = Some(converter.convert(gpu, texture, w, h)?);
                         current_submitted = false;
@@ -887,9 +907,12 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                         Ok(())
                     })
                     .map_err(|e| format!("capture failed: {e}"))?;
+                if converted {
+                    shared.converted_frames.fetch_add(1, Ordering::Relaxed);
+                }
                 if target - last_probe >= PROBE_EVERY {
                     last_probe = target;
-                    if s.converter.looks_black(&s.gpu) {
+                    if s.converter.looks_black(s.gpu) {
                         black_since.get_or_insert(target);
                     } else {
                         black_since = None;
@@ -910,7 +933,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
             if let (Some(frame), true) = (&current, wanted) {
                 let force_key = pending_key || key_due;
                 let mut recovered = false;
-                let accepted = match s.encoder.submit(&s.gpu, frame, target, interval, force_key) {
+                let accepted = match s.encoder.submit(s.gpu, frame, target, interval, force_key) {
                     Ok(accepted) => accepted,
                     Err(EncoderFault::Stalled) => {
                         // submit already kept this frame. Do not snapshot `current` again.

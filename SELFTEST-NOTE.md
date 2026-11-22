@@ -55,3 +55,31 @@ or service initialization. It does not read/write app configuration or data;
 QUICKREPLAY_DATA_DIR, portable and isolated setups are untouched. Only the
 explicit output path and its writer staging file are written. No install,
 tag, merge, or release is needed.
+
+## GPU capture restart soak
+
+On an unlocked Windows desktop, quit the tray QuickReplay and run the test
+build in an interactive PowerShell window. Keep visible motion on the configured
+monitor, such as a looping video in a window. Use your normal video settings.
+For the RTX 3080 Ti repro, confirm the test log reports the NVIDIA hardware
+encoder with HEVC, 1920×1080 at 144 fps. The test disables audio in memory.
+
+```powershell
+$p = Start-Process .\QuickReplay.exe -ArgumentList '--selftest-restarts 50' -NoNewWindow -Wait -PassThru
+$p.ExitCode
+Get-Content "$env:LOCALAPPDATA\QuickReplay\selftest-restarts.log" -Tail 20
+```
+
+Omit `50` to use the default or supply another positive restart count. For a
+portable copy, read `data\selftest-restarts.log` beside the executable. If
+`QUICKREPLAY_DATA_DIR` is set, the test reads its settings and writes its log there.
+
+Each iteration refreshes WGC while capture is running, then goes through the
+service's wake restart, including creation of a new converter and encoder
+park/reuse. It waits for fresh video and usable encoder output. The log shows
+a warmed-up baseline, samples every ten full restarts, and final usage after
+the eight-second graveyard delay. PASS exits 0 and requires growth strictly
+below 30 MiB, hardware encoder reuse, and successful encoder cleanup.
+FAIL exits 1 and records the cause. The soak invokes the service's capture
+restart code directly. Use a real Win+L lock/unlock to also check notification
+timing and capture recovery on the affected PC.

@@ -48,6 +48,25 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
 
+    if let Some(i) = args.iter().position(|arg| arg == "--selftest-restarts") {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        let path = paths::data_dir().join("selftest-restarts.log");
+        logger::init(&path, "selftest-restarts");
+        match capture::selftest::run_restarts(&args[i + 1..]) {
+            Ok(summary) => {
+                log::info!("PASS: {summary}");
+                println!("PASS: {summary}");
+            }
+            Err(err) => {
+                log::error!("FAIL: {err}");
+                eprintln!("FAIL: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if let Some(i) = args.iter().position(|arg| arg == "--selftest-encode") {
         match capture::selftest::run(&args[i + 1..]) {
             Ok(result) => println!("{result}"),

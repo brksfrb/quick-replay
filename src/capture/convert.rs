@@ -203,7 +203,10 @@ impl Converter {
         for (_, view) in &mut self.outputs {
             *view = None;
         }
-        self.processor = Some(Processor { enumerator, processor, input, input_view, in_w, in_h });
+        if let Some(old) = self.processor.replace(Processor { enumerator, processor, input, input_view, in_w, in_h }) {
+            drop(old);
+            gpu.flush();
+        }
         Ok(())
     }
 

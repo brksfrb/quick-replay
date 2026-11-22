@@ -183,3 +183,149 @@ pub(crate) fn run(args: &[String]) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({"ok": true, "frames": seconds * fps, "path": output,
         "encoder": name, "codec": format!("{:?}", encoder.codec), "full_range": !fast_preset, "bitrate_kbps": bitrate_kbps, "fast_preset": fast_preset, "width": width, "height": height}))
 }
+
+/// Drive the same pipeline lifecycle as the wake timer, with a live interactive desktop.
+pub(crate) fn run_restarts(args: &[String]) -> Result<String, String> {
+    use super::{Event, EventSink, Pipeline};
+    use crate::safety::{restart_growth_passes, vram_mb, GRAVEYARD_DELAY};
+    use std::sync::atomic::Ordering;
+
+    let restarts = match args {
+        [] => 50,
+        [n] => n.parse::<u32>().ok().filter(|n| *n > 0).ok_or("usage: --selftest-restarts [N], N must be positive")?,
+        _ => return Err("usage: --selftest-restarts [N]".into()),
+    };
+    let mut config = crate::config::Config::load(&crate::paths::config_path());
+    config.audio.enabled = false;
+    let _com = crate::win::ComGuard::mta();
+    super::mf::startup();
+    let gpu = Gpu::session().map_err(|err| format!("opening capture GPU: {err}"))?;
+    let usage = || gpu.local_vram().map_err(|err| format!("DXGI local VRAM query failed: {err}"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let events = EventSink::new(tx, 0);
+    let buffer_seconds = config.replay.buffer_seconds();
+    let mut pipeline = None;
+    let mut preserved = None;
+    let check_events = || -> Result<(), String> {
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                Event::PipelineFailed { message, .. } => return Err(message),
+                Event::PipelineStale { .. } => return Err("capture became stale".into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    let wait_until = |ready: &dyn Fn() -> bool, timeout_message: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            check_events()?;
+            if ready() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(timeout_message.to_owned())
+    };
+    let wait_for_frames = |pipeline: &Pipeline| {
+        wait_until(
+            &|| {
+                pipeline.shared.converted_frames.load(Ordering::Relaxed) >= 6
+                    && pipeline.shared.video_frames.load(Ordering::Relaxed) >= 6
+            },
+            "capture did not convert and publish six frames within 15 seconds; keep motion visible on the monitor",
+        )
+    };
+
+    let stalls = encoder::stall_counters().0;
+    let result = (|| {
+        pipeline = Some(Pipeline::start(&config, Some(buffer_seconds), events.clone(), 1, None, None)?);
+        let first = pipeline.as_ref().unwrap();
+        let info = &first.info;
+        let codec = config.video.encoding_codec();
+        if !info.hardware || info.codec != codec {
+            return Err(format!("expected a {codec:?} hardware encoder, got {:?} via {}", info.codec, info.encoder));
+        }
+        log::info!(
+            "selftest: {}x{} @ {} fps {codec:?} via {}",
+            info.width,
+            info.height,
+            config.video.fps,
+            info.encoder
+        );
+        wait_for_frames(first).map_err(|err| format!("before restarts: {err}"))?;
+        let before = usage()?;
+        log::info!("vram: {:.1} MB dedicated (before {restarts} restarts, warmed up)", vram_mb(before));
+        let counters = encoder::encoder_counters();
+        for n in 1..=restarts {
+            // Exercise the same in-place WGC reopen used by fullscreen changes before the
+            // full wake-style restart. Wait for a new frame from the fresh capture source.
+            let running = pipeline.as_ref().unwrap();
+            let refreshes = running.shared.capture_refreshes.load(Ordering::Relaxed);
+            running.refresh_capture();
+            wait_until(
+                &|| running.shared.capture_refreshes.load(Ordering::Acquire) > refreshes,
+                "WGC refresh did not complete within 15 seconds",
+            )
+            .map_err(|err| format!("before restart #{n}: {err}"))?;
+            let converted = running.shared.converted_frames.load(Ordering::Relaxed);
+            wait_until(
+                &|| running.shared.converted_frames.load(Ordering::Relaxed) > converted,
+                "the refreshed WGC source did not deliver video within 15 seconds",
+            )
+            .map_err(|err| format!("before restart #{n}: {err}"))?;
+            let next = Pipeline::restart(
+                pipeline.take(),
+                &mut preserved,
+                &config,
+                buffer_seconds,
+                events.clone(),
+                u64::from(n) + 1,
+                "restart self-test",
+            )
+            .map_err(|err| format!("restart #{n}: {err}"))?;
+            if !next.info.hardware || next.info.codec != codec {
+                return Err(format!("restart #{n}: switched to {:?} via {}", next.info.codec, next.info.encoder));
+            }
+            pipeline = Some(next);
+            wait_for_frames(pipeline.as_ref().unwrap()).map_err(|err| format!("restart #{n}: {err}"))?;
+            if n.is_multiple_of(10) {
+                log::info!(
+                    "vram: {:.1} MB dedicated (after restart {n}/{restarts} and video output)",
+                    vram_mb(usage()?)
+                );
+            }
+        }
+        // Compare two active capture sessions; retirements may temporarily inflate usage.
+        std::thread::sleep(GRAVEYARD_DELAY + Duration::from_secs(1));
+        if !encoder::finish_pending_retirements() {
+            return Err("previous encoders are still in the graveyard".into());
+        }
+        wait_for_frames(pipeline.as_ref().unwrap())?;
+        let after = usage()?;
+        log::info!("vram: {:.1} MB dedicated (after {restarts} restarts and graveyard delay)", vram_mb(after));
+        let growth = vram_mb(after) - vram_mb(before);
+        let reused = encoder::encoder_counters().reused - counters.reused;
+        let summary = format!(
+            "{restarts} full restarts and WGC refreshes, {reused} encoder reuses, VRAM {:.1} → {:.1} MB dedicated ({growth:+.1} MB)",
+            vram_mb(before),
+            vram_mb(after),
+        );
+        if reused == 0 {
+            return Err(format!("{summary}; encoder reuse was not exercised"));
+        }
+        if restart_growth_passes(before, after) {
+            Ok(summary)
+        } else {
+            Err(format!("{summary}; expected growth below 30 MB"))
+        }
+    })();
+    drop(pipeline);
+    encoder::shutdown_pooled_encoders();
+    let released = encoder::finish_pending_retirements();
+    match result {
+        Ok(summary) if !released => Err(format!("{summary}; final encoder release timed out")),
+        Ok(summary) if encoder::stall_counters().0 != stalls => Err(format!("{summary}; a hardware encoder stalled")),
+        result => result,
+    }
+}

@@ -26,6 +26,19 @@ pub const ENCODER_REUSE_AGE: Duration = Duration::from_secs(10 * 60);
 /// Staying at 4 leaves room for the one being started while others are still draining.
 pub const HARDWARE_SESSION_BUDGET: u64 = 4;
 
+#[cfg(any(windows, test))]
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+#[cfg(windows)]
+pub fn vram_mb(bytes: u64) -> f64 {
+    bytes as f64 / BYTES_PER_MIB as f64
+}
+
+#[cfg(any(windows, test))]
+pub fn restart_growth_passes(before: u64, after: u64) -> bool {
+    after.saturating_sub(before) < 30 * BYTES_PER_MIB
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeSchedule {
     /// First wake event in a burst: arm the delayed restart.
@@ -478,6 +491,15 @@ mod tests {
         fn evidence(&self) -> usize {
             self.frames.len() + self.recovered.iter().map(Vec::len).sum::<usize>()
         }
+    }
+
+    #[test]
+    fn restart_growth_uses_unrounded_bytes_and_allows_vram_to_drop() {
+        let before = 80 * BYTES_PER_MIB;
+        assert!(restart_growth_passes(before, 0));
+        assert!(restart_growth_passes(before, before));
+        assert!(restart_growth_passes(before, before + 30 * BYTES_PER_MIB - 1));
+        assert!(!restart_growth_passes(before, before + 30 * BYTES_PER_MIB));
     }
 
     #[test]

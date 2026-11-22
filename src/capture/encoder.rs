@@ -1399,13 +1399,11 @@ pub fn note_recovery() {
     log::warn!("re-encoded on a fresh session after a driver stall");
 }
 
-#[cfg(test)]
 pub fn stall_counters() -> (u64, u64) {
     (STALLS.load(Ordering::Relaxed), RECOVERIES.load(Ordering::Relaxed))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
 pub struct EncoderCounters {
     pub created: u64,
     pub reused: u64,
@@ -1413,7 +1411,6 @@ pub struct EncoderCounters {
     pub shut_down: u64,
 }
 
-#[cfg(test)]
 pub fn encoder_counters() -> EncoderCounters {
     EncoderCounters {
         created: HW_CREATED.load(Ordering::Relaxed),

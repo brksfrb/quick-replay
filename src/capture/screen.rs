@@ -29,7 +29,7 @@ pub struct ScreenCapture {
     callback_entered: Arc<AtomicU32>,
     /// After this is set, a late callback only returns; it must not touch the capture objects.
     callback_stop: Arc<AtomicBool>,
-    closed_token: i64,
+    closed_token: Option<i64>,
     /// The newest frame, kept unconverted until the encoder actually needs it.
     held: Option<Direct3D11CaptureFrame>,
     item: GraphicsCaptureItem,
@@ -42,7 +42,13 @@ impl ScreenCapture {
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(HMONITOR(monitor as *mut _))? };
         let size = item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.winrt, FORMAT, POOL_BUFFERS, size)?;
-        let session = pool.CreateCaptureSession(&item)?;
+        let session = match pool.CreateCaptureSession(&item) {
+            Ok(session) => session,
+            Err(err) => {
+                let _ = pool.Close();
+                return Err(err);
+            }
+        };
 
         let closed = Arc::new(AtomicBool::new(false));
         let callback_entered = Arc::new(AtomicU32::new(0));
@@ -50,17 +56,28 @@ impl ScreenCapture {
         let flag = closed.clone();
         let entered = callback_entered.clone();
         let stop = callback_stop.clone();
-        // The token has to be kept: dropping the item while this handler is still registered
-        // (or running on the thread pool) frees the event source under the callback and faults
-        // in ntdll.
-        let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
+        let mut capture = ScreenCapture {
+            pool,
+            session,
+            pool_size: size,
+            closed,
+            callback_entered,
+            callback_stop,
+            closed_token: None,
+            held: None,
+            item,
+            stopped: false,
+        };
+        // Install the cleanup owner before registration or StartCapture can fail.
+        capture.closed_token = Some(capture.item.Closed(&TypedEventHandler::new(move |_, _| {
             entered.fetch_add(1, Ordering::AcqRel);
             if !stop.load(Ordering::Acquire) {
                 flag.store(true, Ordering::Relaxed);
             }
             entered.fetch_sub(1, Ordering::Release);
             Ok(())
-        }))?;
+        }))?);
+        let session = &capture.session;
 
         // Optional features from newer Windows builds; older ones just keep their defaults.
         let _ = session.SetIsCursorCaptureEnabled(cursor);
@@ -72,18 +89,7 @@ impl ScreenCapture {
         let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
 
         session.StartCapture()?;
-        Ok(ScreenCapture {
-            pool,
-            session,
-            pool_size: size,
-            closed,
-            callback_entered,
-            callback_stop,
-            closed_token,
-            held: None,
-            item,
-            stopped: false,
-        })
+        Ok(capture)
     }
 
     /// Unsubscribes the Closed callback, waits until any in-flight call has returned, then closes
@@ -95,7 +101,9 @@ impl ScreenCapture {
         }
         self.stopped = true;
         self.callback_stop.store(true, Ordering::Release);
-        let _ = self.item.RemoveClosed(self.closed_token);
+        if let Some(token) = self.closed_token.take() {
+            let _ = self.item.RemoveClosed(token);
+        }
         let deadline = Instant::now() + Duration::from_millis(500);
         while self.callback_entered.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
@@ -105,12 +113,16 @@ impl ScreenCapture {
         }
         // Stop production first. The pool only has a couple of buffers; draining without
         // closing the session can spin if a new frame arrives every iteration.
-        let _ = self.session.Close();
+        if let Err(err) = self.session.Close() {
+            log::debug!("closing WGC session: {err}");
+        }
         for _ in 0..8 {
             let Ok(frame) = self.pool.TryGetNextFrame() else { break };
             let _ = frame.Close();
         }
-        let _ = self.pool.Close();
+        if let Err(err) = self.pool.Close() {
+            log::debug!("closing WGC frame pool: {err}");
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -140,15 +152,28 @@ impl ScreenCapture {
         let mut changed = None::<f32>;
         while let Ok(frame) = self.pool.TryGetNextFrame() {
             *changed.get_or_insert(0.0) += self.changed_share(&frame);
-            let content = frame.ContentSize()?;
-            if let Some(old) = self.held.replace(frame) {
-                let _ = old.Close();
-            }
-            // Resolution changed (e.g. a game switched modes): resize the pool for the next frames.
+            let content = match frame.ContentSize() {
+                Ok(content) => content,
+                Err(err) => {
+                    let _ = frame.Close();
+                    return Err(err);
+                }
+            };
+            // Return checked-out surfaces before replacing their pool's buffers.
             if content.Width != self.pool_size.Width || content.Height != self.pool_size.Height {
+                if let Some(old) = self.held.take() {
+                    let _ = old.Close();
+                }
+                let _ = frame.Close();
+                drop(frame);
                 self.pool.Recreate(&gpu.winrt, FORMAT, POOL_BUFFERS, content)?;
                 self.pool_size = content;
-                changed = Some(1.0);
+                gpu.flush();
+                gpu.log_restart_vram("WGC frame pool resized");
+                return Ok(Some(1.0));
+            }
+            if let Some(old) = self.held.replace(frame) {
+                let _ = old.Close();
             }
         }
         Ok(changed.map(|c| c.min(1.0)))
