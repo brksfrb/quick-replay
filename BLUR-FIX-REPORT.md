@@ -10,7 +10,7 @@ Reviewed against `main` at `cf0844c` (v0.1.6). Existing uncommitted capture edit
 - The converter outputs NV12 (4:2:0). Chroma resolution is lower than luma resolution, which can soften colored desktop text and subpixel antialiasing. This format remains unchanged for encoder compatibility and reasonable load.
 - The modern D3D11 context already requested full-range RGB BT.709 input and studio-range BT.709 output. The legacy context had no explicit color-space fallback.
 
-These are verified configuration issues/limitations, not a measured attribution of Burak's blur. Relative contributions from scaling, bitrate, encoder implementation, chroma subsampling, display scaling and playback resizing remain suspected until controlled PC comparisons.
+These are verified configuration issues/limitations, not a measured attribution of the reported blur. Relative contributions from scaling, bitrate, encoder implementation, chroma subsampling, display scaling and playback resizing remain suspected until controlled PC comparisons.
 
 ## Files and behavior changed
 
@@ -36,7 +36,7 @@ Yes, by construction: `config::Video::output_size` removes the selected-height d
 - `cargo build --workspace --target x86_64-pc-windows-msvc -j 2`: compiled the Windows sources but failed at final linking because `link.exe` is missing. The Rust target is available; the full MSVC linker/SDK environment is not. No runnable Windows executable was produced. Windows GPU/runtime tests cannot run on this Linux host.
 - `.github/workflows/ci.yml` runs on `windows-latest` and requires formatting, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. It triggers on pull requests and pushes to main; a feature-branch push alone does not trigger it. This configuration was inspected, not an assertion that remote CI has passed.
 
-## Burak's PC test plan
+## Windows PC test plan
 
 1. Compare v0.1.6 and this branch on the same monitor, codec, FPS, output resolution and quality. Capture small black/white and colored text, fine lines, browser content, scrolling and game motion. Inspect recordings at 100% pixel size in the same player; avoid player rescaling when judging text.
 2. On a monitor above 1080p, compare 1080p Medium and High between builds, then Native Medium/High. Keep FPS fixed (start with 60). Record output dimensions and actual bitrate/file size. Native should preserve more text detail; the new downscale hint's benefit is driver dependent.
@@ -53,7 +53,7 @@ No merge, tag or release is part of this change.
 
 ## Follow-up: 1080p144 sharpness
 
-Burak reported only a small improvement on a 1920×1080 / RTX 3080 Ti setup at H.264 High, 144 fps, with clips averaging roughly 21–30 Mbps. Code review confirmed that the old 28 Mbps 1080p60 High reference and pixel-rate exponent 0.75 reduced bits per pixel per frame as FPS increased (about 54 Mbps / 0.181 bpp at 1080p144). The transform also still forced MF_LOW_LATENCY=1, despite the quality-mode CodecAPI setting.
+Testing showed only a small improvement on a 1920×1080 / RTX 3080 Ti setup at H.264 High, 144 fps, with clips averaging roughly 21–30 Mbps. Code review confirmed that the old 28 Mbps 1080p60 High reference and pixel-rate exponent 0.75 reduced bits per pixel per frame as FPS increased (about 54 Mbps / 0.181 bpp at 1080p144). The transform also still forced MF_LOW_LATENCY=1, despite the quality-mode CodecAPI setting.
 
 Automatic bitrates now use width×height×fps×bpp/1000, with Low=0.08, Medium=0.16 and High=0.32 bpp, HEVC factor 0.65, and a 1,000–150,000 kbps clamp. H.264 High at 1080p144 targets 95,551 kbps (~95.6 Mbps). Custom retains its 500–150,000 kbps clamp; its UI slider now reaches 150,000. Constant-quality encoding remains content dependent and does not guarantee this average bitrate.
 
@@ -63,7 +63,7 @@ Follow-up validation on Linux: cargo fmt passed; cargo test --workspace passed (
 
 ## Follow-up to 10867f7: native conversion, full range and Maximum
 
-Burak's High/H.264 ~95 Mbps result was better but still soft. At `10867f7`, `convert.rs::processor_usage` still chose OPTIMAL_SPEED for 1:1 conversion. Every non-Low conversion now requests OPTIMAL_QUALITY, including native and upscale. RGB remains full BT.709; non-fast output now requests full-range BT.709 in the modern context and nominal 0–255 in the legacy bitfield. Encoder input/output media types and MP4 nclx now match that range. Low retains speed processing and limited range. AutoProcessingMode stays false; no sharpening was added. These are driver requests, not proof of improved GPU output or encoder VUI compliance.
+The High/H.264 ~95 Mbps result was better but still soft. At `10867f7`, `convert.rs::processor_usage` still chose OPTIMAL_SPEED for 1:1 conversion. Every non-Low conversion now requests OPTIMAL_QUALITY, including native and upscale. RGB remains full BT.709; non-fast output now requests full-range BT.709 in the modern context and nominal 0–255 in the legacy bitfield. Encoder input/output media types and MP4 nclx now match that range. Low retains speed processing and limited range. AutoProcessingMode stays false; no sharpening was added. These are driver requests, not proof of improved GPU output or encoder VUI compliance.
 
 Chroma siting: windows-rs 0.62.2 exposes FULL_G22_LEFT_P709, but no FULL_G22_TOPLEFT_P709. We therefore use LEFT, preserving the existing siting while changing range. LEFT describes the position of the sparse chroma samples relative to luma; it does not restore color resolution. NV12 shares chroma across each 2×2 luma block, so thin colored glyphs and subpixel text antialiasing still lose detail. Full range provides more quantization levels; it cannot recover chroma removed by 4:2:0.
 
