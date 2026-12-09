@@ -17,6 +17,6 @@ Validation:
 - MSVC cross-target Clippy for the workspace and all targets with `-D warnings`: passed.
 - Full MSVC cross-build reached final linking, then failed because this Linux host lacks `link.exe`; no Windows executable or GPU runtime validation is available here.
 - Formatting and diff whitespace checks passed.
-- See `BLUR-FIX-REPORT.md` for full build/Clippy results, code evidence, runtime limits and Burak's PC comparison plan. Visual improvement and encoder load still require Windows GPU testing; configured PR CI runs on `windows-latest`.
+- See `BLUR-FIX-REPORT.md` for full build/Clippy results, code evidence, runtime limits and the Windows PC comparison plan. Visual improvement and encoder load still require Windows GPU testing; configured PR CI runs on `windows-latest`.
 
 No merge, tag or release requested.
