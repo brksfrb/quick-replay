@@ -5,6 +5,7 @@ use super::thumbs::Thumbnails;
 use crate::win::{clipboard, shell, wide};
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,6 +22,11 @@ use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificL
 
 const CARD_MIN_WIDTH: f32 = 240.0;
 const CARD_GAP: f32 = 16.0;
+/// Room under a card's thumbnail for its name and details.
+const CARD_TEXT_HEIGHT: f32 = 58.0;
+/// Rows above and below the visible ones whose thumbnails are loaded already, so scrolling
+/// doesn't show cards that are still empty.
+const PREFETCH_ROWS: usize = 12;
 /// Seconds between 1601-01-01 (FILETIME) and 1970-01-01.
 const FILETIME_UNIX_OFFSET: u64 = 11_644_473_600;
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -144,6 +150,12 @@ fn watch(dir: PathBuf, ctx: egui::Context, dirty: Arc<AtomicBool>, generation: A
     }
 }
 
+/// The up to `ahead` rows just above and just below the `shown` ones, out of `rows` in all.
+fn rows_near(shown: &Range<usize>, rows: usize, ahead: usize) -> (Range<usize>, Range<usize>) {
+    let end = shown.end.min(rows);
+    (shown.start.saturating_sub(ahead)..shown.start.min(rows), end..(end + ahead).min(rows))
+}
+
 impl Library {
     pub fn new(ctx: egui::Context, dir: PathBuf) -> Library {
         let mut library = Library {
@@ -256,21 +268,44 @@ impl Library {
             return action;
         }
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let width = ui.available_width();
-            let columns = ((width + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP)).floor().max(1.0) as usize;
-            let card_w = (width - CARD_GAP * (columns as f32 - 1.0)) / columns as f32;
-            for row in visible.chunks(columns) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = CARD_GAP;
-                    for &index in row {
-                        let result = self.card(ui, index, card_w);
-                        if !matches!(result, LibraryAction::None) {
-                            action = result;
+        // Only the rows on screen are laid out, and only their thumbnails and those of the rows
+        // near them are loaded: a library of hundreds of clips costs the same as a few screenfuls.
+        let width = ui.available_width() - ui.spacing().scroll.allocated_width();
+        let columns = ((width + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP)).floor().max(1.0) as usize;
+        let card_w = (width - CARD_GAP * (columns as f32 - 1.0)) / columns as f32;
+        // `show_rows` places rows `row_h + item_spacing.y` apart, so the gap between rows is
+        // that spacing and nothing else.
+        let row_h = card_w * 9.0 / 16.0 + CARD_TEXT_HEIGHT;
+        let rows = visible.len().div_ceil(columns);
+        ui.spacing_mut().item_spacing.y = CARD_GAP;
+        let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        #[cfg(debug_assertions)]
+        let scroll = match super::devshot::DevShot::scroll() {
+            Some(offset) => scroll.vertical_scroll_offset(offset),
+            None => scroll,
+        };
+        scroll.show_rows(ui, row_h, rows, |ui, shown| {
+            let (above, below) = rows_near(&shown, rows, PREFETCH_ROWS);
+            for row in shown {
+                let cards = &visible[row * columns..((row + 1) * columns).min(visible.len())];
+                // Keyed by the first video, so a card keeps its id (and open menu) while scrolling.
+                ui.push_id(cards[0], |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = CARD_GAP;
+                        for &index in cards {
+                            let result = self.card(ui, index, card_w);
+                            if !matches!(result, LibraryAction::None) {
+                                action = result;
+                            }
                         }
-                    }
+                    });
                 });
-                ui.add_space(CARD_GAP);
+            }
+            // After the visible cards, so their thumbnails are first in line.
+            for row in below.chain(above.rev()) {
+                for &index in &visible[row * columns..((row + 1) * columns).min(visible.len())] {
+                    self.thumbs.prefetch(&self.videos[index].path);
+                }
             }
         });
         action
@@ -278,7 +313,7 @@ impl Library {
 
     fn card(&mut self, ui: &mut Ui, index: usize, width: f32) -> LibraryAction {
         let thumb_h = width * 9.0 / 16.0;
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, thumb_h + 58.0), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, thumb_h + CARD_TEXT_HEIGHT), Sense::click());
         let video = &self.videos[index];
         let path = video.path.clone();
         let hovered = response.hovered();
@@ -402,7 +437,18 @@ fn empty_state(ui: &mut Ui, no_videos: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::days_from_civil;
+    use super::{days_from_civil, rows_near};
+
+    #[test]
+    fn thumbnails_are_loaded_for_the_rows_around_the_visible_ones() {
+        // 100 rows, rows 20..25 on screen: the 12 rows before and the 12 after.
+        assert_eq!(rows_near(&(20..25), 100, 12), (8..20, 25..37));
+        // At the top and the bottom there is nothing further to load.
+        assert_eq!(rows_near(&(0..5), 100, 12), (0..0, 5..17));
+        assert_eq!(rows_near(&(95..100), 100, 12), (83..95, 100..100));
+        // Fewer rows than fit on screen.
+        assert_eq!(rows_near(&(0..3), 3, 12), (0..0, 3..3));
+    }
 
     #[test]
     fn civil_day_numbers() {

@@ -39,6 +39,18 @@ impl Timeline {
         self.samples.extend(data[skip..].iter().map(|s| s * gain));
     }
 
+    /// Adds `frames` silent stereo frames at `position` without allocating a temporary buffer.
+    pub fn place_silence(&mut self, position: Option<i64>, frames: usize) {
+        let end = self.end();
+        let position = match position {
+            Some(p) if (p - end).abs() > JITTER_FRAMES => p,
+            _ => end,
+        };
+        self.pad(position - end);
+        let skip = ((end - position).max(0) as usize).min(frames);
+        self.pad((frames - skip) as i64);
+    }
+
     /// Fills with silence up to `position` (used while a source delivers nothing).
     pub fn pad_to(&mut self, position: i64) {
         let end = self.end();

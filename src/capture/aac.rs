@@ -14,6 +14,7 @@ const AAC_LC_LEVEL: u32 = 0x29;
 pub struct AacEncoder {
     transform: IMFTransform,
     output_size: u32,
+    output_sample: Option<IMFSample>,
 }
 
 /// The Windows encoder only accepts these average byte rates (96/128/160/192 kbps).
@@ -49,18 +50,32 @@ impl AacEncoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         }
         let output_size = unsafe { transform.GetOutputStreamInfo(0)?.cbSize }.max(8192);
-        Ok(AacEncoder { transform, output_size })
+        Ok(AacEncoder { transform, output_size, output_sample: None })
     }
 
     /// Encodes interleaved stereo PCM; returns the AAC frames that came out (1024 samples each).
     pub fn encode(&mut self, pcm: &[i16], time: i64) -> Result<Vec<Vec<u8>>> {
-        let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        // Windows targets are always little-endian, so `pcm` already has the exact byte layout.
+        #[cfg(target_endian = "little")]
+        let bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), std::mem::size_of_val(pcm)) };
+        #[cfg(not(target_endian = "little"))]
+        let owned: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        #[cfg(not(target_endian = "little"))]
+        let bytes = owned.as_slice();
         let duration = pcm.len() as i64 / i64::from(CHANNELS) * super::clock::HNS_PER_SEC / i64::from(SAMPLE_RATE);
-        let sample = mf::sample_from_bytes(&bytes, time, duration)?;
+        let sample = mf::sample_from_bytes(bytes, time, duration)?;
         unsafe { self.transform.ProcessInput(0, &sample, 0)? };
         let mut frames = Vec::new();
         loop {
-            let out = mf::empty_sample(self.output_size)?;
+            let out = match self.output_sample.take() {
+                Some(existing) => {
+                    if let Ok(buf) = unsafe { existing.GetBufferByIndex(0) } {
+                        let _ = unsafe { buf.SetCurrentLength(0) };
+                    }
+                    existing
+                }
+                None => mf::empty_sample(self.output_size)?,
+            };
             let mut buffer = MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
                 pSample: std::mem::ManuallyDrop::new(Some(out)),
@@ -75,12 +90,16 @@ impl AacEncoder {
                 Ok(()) => {
                     if let Some(sample) = sample {
                         let data = mf::sample_bytes(&sample)?;
+                        self.output_sample = Some(sample);
                         if !data.is_empty() {
                             frames.push(data);
                         }
                     }
                 }
-                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    self.output_sample = sample;
+                    break;
+                }
                 Err(err) => return Err(err),
             }
         }

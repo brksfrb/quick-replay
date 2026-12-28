@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use windows::core::{Interface, Result, GUID};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::*;
@@ -44,6 +44,8 @@ pub struct VideoEncoder {
     need_input: u32,
     provides_samples: bool,
     output_size: u32,
+    /// Reusable output sample when the MFT does not allocate its own (`!provides_samples`).
+    output_sample: Option<IMFSample>,
     input: Input,
     input_id: u32,
     output_id: u32,
@@ -117,10 +119,10 @@ enum Request {
         time: i64,
         duration: i64,
         force_key: bool,
-        reply: Sender<std::result::Result<bool, windows::core::Error>>,
+        reply: Sender<std::result::Result<(bool, Vec<EncodedFrame>), windows::core::Error>>,
     },
     Poll {
-        reply: Sender<std::result::Result<(), windows::core::Error>>,
+        reply: Sender<std::result::Result<Vec<EncodedFrame>, windows::core::Error>>,
     },
     TakeOutput {
         reply: Sender<Vec<EncodedFrame>>,
@@ -245,7 +247,38 @@ fn set_codec_value(api: &ICodecAPI, key: &GUID, value: &windows::Win32::System::
     unsafe { api.SetValue(key, value) }.is_ok()
 }
 
-fn configure_codec_api(api: &ICodecAPI, s: &Settings) {
+/// Debug builds only: `QUICKREPLAY_ENC_<NAME>=<number>` overrides one encoder knob, to measure
+/// what each costs (see `--selftest-encode`).
+fn tuning_override(name: &str) -> Option<u32> {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var(format!("QUICKREPLAY_ENC_{name}")).ok()?.parse().ok()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// `CODECAPI_AVEncCommonQualityVsSpeed` for every preset but Low (0 = fastest, 100 = best).
+///
+/// 100 asks the hardware for its slowest mode. Measured on an RTX 3080 Ti with 1080p gameplay,
+/// HEVC, constant quality: 100 encodes at most 108 frames a second (less than a 144 fps capture
+/// needs) and 33 encodes 299, for 0.5 dB less PSNR (44.5 to 44.0) and 7% more bits. The picture
+/// quality is set by the rate control, not by this. AMD and Intel encoders map the scale their
+/// own way and have not been measured, so they keep 100.
+fn quality_speed(vendor: u32) -> u32 {
+    if vendor == NVIDIA_VENDOR_ID {
+        33
+    } else {
+        100
+    }
+}
+
+fn configure_codec_api(api: &ICodecAPI, s: &Settings, vendor: u32) {
     let bitrate = s.bitrate_kbps.saturating_mul(1000);
     // Prefer constant quality; fall back to budgeted VBR when the driver rejects it.
     let modes: &[_] = if s.fast_preset {
@@ -258,11 +291,14 @@ fn configure_codec_api(api: &ICodecAPI, s: &Settings) {
             eAVEncCommonRateControlMode_CBR,
         ]
     };
+    let forced = tuning_override("RC").map(|mode| eAVEncCommonRateControlMode(mode as i32));
+    let modes = forced.as_ref().map_or(modes, std::slice::from_ref);
+    let quality = tuning_override("QUALITY").unwrap_or(93);
     let mut selected = None;
     for &mode in modes {
         if set_codec_value(api, &CODECAPI_AVEncCommonRateControlMode, &mf::variant_u32(mode.0 as u32)) {
             if mode == eAVEncCommonRateControlMode_Quality
-                && !set_codec_value(api, &CODECAPI_AVEncCommonQuality, &mf::variant_u32(93))
+                && !set_codec_value(api, &CODECAPI_AVEncCommonQuality, &mf::variant_u32(quality))
             {
                 continue;
             }
@@ -280,10 +316,12 @@ fn configure_codec_api(api: &ICodecAPI, s: &Settings) {
     set_codec_value(api, &CODECAPI_AVEncMPVGOPSize, &mf::variant_u32(s.fps * 2));
     // No B-frames, so decode order equals display order and muxing stays simple.
     set_codec_value(api, &CODECAPI_AVEncMPVDefaultBPictureCount, &mf::variant_u32(0));
-    set_codec_value(api, &CODECAPI_AVLowLatencyMode, &mf::variant_bool(s.fast_preset));
+    let low_latency = tuning_override("LOWLATENCY").map_or(s.fast_preset, |v| v != 0);
+    set_codec_value(api, &CODECAPI_AVLowLatencyMode, &mf::variant_bool(low_latency));
     // Explicitly reset both modes; parked sessions retain their codec properties.
-    let speed = if s.fast_preset { 0 } else { 100 };
-    set_codec_value(api, &CODECAPI_AVEncCommonQualityVsSpeed, &mf::variant_u32(speed));
+    let speed = tuning_override("SPEED").unwrap_or(if s.fast_preset { 0 } else { quality_speed(vendor) });
+    let speed_set = set_codec_value(api, &CODECAPI_AVEncCommonQualityVsSpeed, &mf::variant_u32(speed));
+    log::info!("encoder quality-vs-speed {speed} (accepted: {speed_set}), low latency {low_latency}");
 }
 
 fn video_type(sub: &GUID, s: &Settings) -> Result<IMFMediaType> {
@@ -314,6 +352,9 @@ impl VideoEncoder {
                 log::info!("reusing hardware encoder {} ({}x{})", encoder.name, encoder.width, encoder.height);
                 return Ok(encoder);
             }
+            // Release any parked encoders for older formats or past reuse age so they don't
+            // sit in VRAM holding NVENC sessions indefinitely.
+            retire_stale_parked(gpu, settings);
             if !acquire_hardware_slot() {
                 log::warn!("hardware session budget is full of sessions that cannot be released; using software");
             } else {
@@ -439,7 +480,7 @@ impl VideoEncoder {
 
         let codec_api = transform.cast::<ICodecAPI>().ok();
         if let Some(api) = &codec_api {
-            configure_codec_api(api, s);
+            configure_codec_api(api, s, gpu.vendor);
         }
 
         let (mut input_id, mut output_id) = (0u32, 0u32);
@@ -510,6 +551,7 @@ impl VideoEncoder {
             need_input: 0,
             provides_samples,
             output_size: info.cbSize.max(s.width * s.height),
+            output_sample: None,
             input,
             input_id,
             output_id,
@@ -567,11 +609,19 @@ impl VideoEncoder {
                 force_key,
                 reply,
             });
-            self.keep_if_outstanding(&result, owned, time, duration);
-            if matches!(result, Err(EncoderFault::Stalled)) {
+            let (accepted_res, produced) = match result {
+                Ok((accepted, produced)) => (Ok(accepted), produced),
+                Err(err) => (Err(err), Vec::new()),
+            };
+            self.keep_if_outstanding(&accepted_res, owned, time, duration);
+            if !produced.is_empty() {
+                self.acknowledge(produced.len());
+                self.output.extend(produced);
+            }
+            if matches!(accepted_res, Err(EncoderFault::Stalled)) {
                 self.abandon_after_stall(StallPhase::Submit);
             }
-            return result;
+            return accepted_res;
         }
         let accepted = self.submit_local(gpu, frame, time, duration, force_key).map_err(EncoderFault::Native)?;
         if accepted {
@@ -622,17 +672,35 @@ impl VideoEncoder {
         }
         let driver = self.remote.as_ref().map(|remote| remote.tx.clone());
         if let Some(driver) = driver {
-            let result = remote_call(&driver, |reply| Request::Poll { reply });
-            if matches!(result, Err(EncoderFault::Stalled)) {
-                self.abandon_after_stall(StallPhase::ProcessOutput);
+            match remote_call(&driver, |reply| Request::Poll { reply }) {
+                Ok(produced) => {
+                    if !produced.is_empty() {
+                        self.acknowledge(produced.len());
+                        self.output.extend(produced);
+                    }
+                    return Ok(());
+                }
+                Err(EncoderFault::Stalled) => {
+                    self.abandon_after_stall(StallPhase::ProcessOutput);
+                    return Err(EncoderFault::Stalled);
+                }
+                Err(err) => return Err(err),
             }
-            return result;
         }
         self.poll_local().map_err(EncoderFault::Native)
     }
 
     fn poll_local(&mut self) -> Result<()> {
         self.pump()
+    }
+
+    /// Takes frames already collected by `submit` or `poll` without an extra worker round-trip.
+    pub fn take_ready_output(&mut self) -> Vec<EncodedFrame> {
+        let frames = std::mem::take(&mut self.output);
+        if self.remote.is_none() {
+            self.acknowledge(frames.len());
+        }
+        frames
     }
 
     /// Encoded frames that have come out since the last call.
@@ -676,6 +744,11 @@ impl VideoEncoder {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_unacknowledged(&self) -> bool {
         !self.inflight.is_empty()
+    }
+
+    /// Nothing was submitted that hasn't come out again, so there is nothing to collect.
+    pub fn is_idle(&self) -> bool {
+        !self.poisoned && self.inflight.is_empty() && self.output.is_empty()
     }
 
     fn keep_if_outstanding(
@@ -774,7 +847,20 @@ impl VideoEncoder {
 
     /// Returns true if a frame (or a format change) came out.
     fn pull_output(&mut self) -> Result<bool> {
-        let sample = if self.provides_samples { None } else { Some(mf::empty_sample(self.output_size)?) };
+        let sample = if self.provides_samples {
+            None
+        } else {
+            let cached = match self.output_sample.take() {
+                Some(existing) => {
+                    if let Ok(buf) = unsafe { existing.GetBufferByIndex(0) } {
+                        let _ = unsafe { buf.SetCurrentLength(0) };
+                    }
+                    existing
+                }
+                None => mf::empty_sample(self.output_size)?,
+            };
+            Some(cached)
+        };
         let mut buffer = MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: self.output_id,
             pSample: ManuallyDrop::new(sample),
@@ -790,6 +876,9 @@ impl VideoEncoder {
                 if let Some(sample) = sample {
                     let time = unsafe { sample.GetSampleTime() }.unwrap_or(0);
                     let data = mf::sample_bytes(&sample)?;
+                    if !self.provides_samples {
+                        self.output_sample = Some(sample);
+                    }
                     if !data.is_empty() {
                         self.output.push(EncodedFrame { time, data });
                     }
@@ -801,10 +890,21 @@ impl VideoEncoder {
                 let new_type = unsafe { transform.GetOutputAvailableType(self.output_id, 0)? };
                 unsafe { transform.SetOutputType(self.output_id, &new_type, 0)? };
                 let info = unsafe { transform.GetOutputStreamInfo(self.output_id)? };
-                self.output_size = info.cbSize.max(self.output_size);
+                let new_size = info.cbSize.max(self.output_size);
+                if new_size > self.output_size {
+                    self.output_size = new_size;
+                    self.output_sample = None;
+                } else if !self.provides_samples {
+                    self.output_sample = sample;
+                }
                 Ok(true)
             }
-            Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
+            Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                if !self.provides_samples {
+                    self.output_sample = sample;
+                }
+                Ok(false)
+            }
             Err(err) => Err(err),
         }
     }
@@ -957,6 +1057,7 @@ impl VideoEncoder {
         let transform = self.transform.take()?;
         // Drop the staging texture while the device is still certainly alive.
         let _ = std::mem::replace(&mut self.input, Input::Gpu);
+        self.output_sample = None;
         self.output.clear();
         Some(NativeParts {
             device: self.device.take(),
@@ -1074,6 +1175,7 @@ fn encoder_shell(codec: Codec, name: String, remote: Option<Remote>) -> VideoEnc
         need_input: 0,
         provides_samples: false,
         output_size: 0,
+        output_sample: None,
         input: Input::Gpu,
         input_id: 0,
         output_id: 0,
@@ -1127,20 +1229,11 @@ fn join_within(handle: std::thread::JoinHandle<()>, limit: Duration) -> bool {
     }
 }
 
+/// `source` in a form that stays unchanged for as long as the caller (or anyone the caller hands
+/// it to) holds a reference. Pictures the converter drew are used as they are; anything else is
+/// copied.
 pub(crate) fn snapshot_texture(gpu: &Gpu, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { source.GetDesc(&mut desc) };
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = 0;
-    desc.MiscFlags = 0;
-    let mut copy = None;
-    unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut copy))? };
-    let Some(copy) = copy else {
-        return Err(windows::core::Error::empty());
-    };
-    unsafe { gpu.context.CopyResource(&copy, source) };
-    Ok(copy)
+    super::frame_pool::stable(gpu, source)
 }
 
 fn driver_loop(mut encoder: VideoEncoder, rx: mpsc::Receiver<Request>) {
@@ -1149,7 +1242,9 @@ fn driver_loop(mut encoder: VideoEncoder, rx: mpsc::Receiver<Request>) {
         match request {
             Request::Submit { frame, time, duration, force_key, reply } => {
                 // Hardware input is a GPU texture. The system-memory path does not use this thread.
-                let result = encoder.submit_local_texture(&frame.0, time, duration, force_key);
+                let result = encoder
+                    .submit_local_texture(&frame.0, time, duration, force_key)
+                    .map(|accepted| (accepted, std::mem::take(&mut encoder.output)));
                 if reply.send(result).is_err() {
                     log::error!(
                         "driver call finished after the deadline; leaking {} instead of releasing it",
@@ -1161,7 +1256,7 @@ fn driver_loop(mut encoder: VideoEncoder, rx: mpsc::Receiver<Request>) {
                 }
             }
             Request::Poll { reply } => {
-                let result = encoder.poll_local();
+                let result = encoder.poll_local().map(|()| std::mem::take(&mut encoder.output));
                 if reply.send(result).is_err() {
                     log::error!(
                         "driver poll finished after the deadline; leaking {} instead of releasing it",
@@ -1285,6 +1380,7 @@ impl NativeParts {
             need_input: 0,
             provides_samples: self.provides_samples,
             output_size: self.output_size,
+            output_sample: None,
             input: Input::Gpu,
             input_id: self.input_id,
             output_id: self.output_id,
@@ -1558,6 +1654,30 @@ fn wait_for_hardware_create_gap() {
         drop(last);
         let remain = gap.saturating_sub(now.saturating_duration_since(previous));
         std::thread::sleep(remain.min(Duration::from_millis(200)).max(Duration::from_millis(10)));
+    }
+}
+
+fn retire_stale_parked(gpu: &Gpu, settings: &Settings) {
+    let wanted = session_key(gpu, settings);
+    let stale: Vec<NativeParts> = {
+        let mut pool = pool_lock();
+        let mut keep = Vec::with_capacity(pool.sessions.len());
+        let mut drop_list = Vec::new();
+        for parts in pool.sessions.drain(..) {
+            let aged_out = crate::safety::retire_reused_encoder(parts.sessions, parts.born.elapsed());
+            if parts.key() != wanted || aged_out || parts.broken {
+                drop_list.push(parts);
+            } else {
+                keep.push(parts);
+            }
+        }
+        pool.sessions = keep;
+        drop_list
+    };
+    for parts in stale {
+        log::info!("retiring stale parked hardware encoder {}", parts.name);
+        let name = parts.name.clone();
+        log_undelivered(&name, &bury(parts));
     }
 }
 
@@ -2053,6 +2173,13 @@ mod tests {
     use super::{fallback_after, HW_FAILURES_BEFORE_SOFTWARE};
 
     #[test]
+    fn only_the_measured_vendor_gets_the_faster_encoder_mode() {
+        assert_eq!(super::quality_speed(0x10DE), 33, "NVIDIA");
+        assert_eq!(super::quality_speed(0x1002), 100, "AMD is not measured: unchanged");
+        assert_eq!(super::quality_speed(0x8086), 100, "Intel is not measured: unchanged");
+    }
+
+    #[test]
     fn worker_shutdown_returns_without_holding_a_sender() {
         let mut encoder =
             super::host_on_worker(super::encoder_shell(crate::config::Codec::H264, "shutdown".into(), None));
@@ -2381,7 +2508,7 @@ mod media_foundation {
         for frame in &encoded {
             let (sample, key) = annexb_to_sample(VideoCodec::H264, &frame.data, &mut params);
             if !sample.is_empty() {
-                packets.push(super::super::Packet { time: frame.time, data: Arc::<[u8]>::from(sample), key });
+                packets.push(super::super::Packet { time: frame.time, data: Arc::new(sample), key });
             }
         }
         assert!(params.is_complete(VideoCodec::H264), "{label} encoder produced no parameter sets");

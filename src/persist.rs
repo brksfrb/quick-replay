@@ -6,8 +6,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::path::Path;
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -112,64 +111,6 @@ fn verify_same(left: &Path, right: &Path, expect: u64) -> io::Result<()> {
     }
 }
 
-/// One checkpoint publish. A newer ticket makes an older in-flight writer drop its temp file
-/// instead of replacing the shared destination.
-#[derive(Debug)]
-pub struct CheckpointGate {
-    latest: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckpointTicket {
-    generation: u64,
-}
-
-impl CheckpointGate {
-    pub fn begin(&mut self) -> CheckpointTicket {
-        self.latest += 1;
-        CheckpointTicket { generation: self.latest }
-    }
-
-    pub fn temp_path(ticket: CheckpointTicket, dest: &Path) -> PathBuf {
-        let name = dest.file_name().unwrap_or_default().to_string_lossy();
-        dest.with_file_name(format!("{name}.{:016x}.tmp", ticket.generation))
-    }
-
-    /// Replaces `dest` only when `ticket` is still the newest begin() call.
-    pub fn publish(&self, ticket: CheckpointTicket, temp: &Path, dest: &Path) -> io::Result<bool> {
-        if ticket.generation != self.latest {
-            let _ = std::fs::remove_file(temp);
-            return Ok(false);
-        }
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        if let Err(err) = replace_file(temp, dest) {
-            let _ = std::fs::remove_file(temp);
-            return Err(err);
-        }
-        Ok(true)
-    }
-}
-
-fn checkpoint_gate() -> MutexGuard<'static, CheckpointGate> {
-    CHECKPOINT_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-static CHECKPOINT_GATE: Mutex<CheckpointGate> = Mutex::new(CheckpointGate { latest: 0 });
-
-pub fn begin_checkpoint() -> CheckpointTicket {
-    checkpoint_gate().begin()
-}
-
-pub fn checkpoint_temp(ticket: CheckpointTicket, dest: &Path) -> PathBuf {
-    CheckpointGate::temp_path(ticket, dest)
-}
-
-pub fn publish_checkpoint(ticket: CheckpointTicket, temp: &Path, dest: &Path) -> io::Result<bool> {
-    checkpoint_gate().publish(ticket, temp, dest)
-}
-
 /// Moves `from` onto `to`. `from` must already be fully written and flushed.
 pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
@@ -248,28 +189,6 @@ mod tests {
         assert!(!err.to_string().is_empty());
         assert_eq!(std::fs::read(&src).unwrap(), bytes, "the checkpoint must still be the original bytes");
         assert!(!dest.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_slow_checkpoint_cannot_overwrite_a_newer_one() {
-        let dir = std::env::temp_dir().join(format!("qr-checkpoint-gen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("replay-checkpoint.mp4");
-        std::fs::write(&dest, b"previous").unwrap();
-        let mut gate = CheckpointGate { latest: 0 };
-        let older = gate.begin();
-        let newer = gate.begin();
-        assert_ne!(CheckpointGate::temp_path(older, &dest), CheckpointGate::temp_path(newer, &dest));
-        let old_tmp = CheckpointGate::temp_path(older, &dest);
-        let new_tmp = CheckpointGate::temp_path(newer, &dest);
-        std::fs::write(&new_tmp, b"newer-checkpoint").unwrap();
-        std::fs::write(&old_tmp, b"stale-checkpoint").unwrap();
-        assert!(gate.publish(newer, &new_tmp, &dest).unwrap());
-        assert!(!gate.publish(older, &old_tmp, &dest).unwrap(), "the older worker must not publish");
-        assert_eq!(std::fs::read(&dest).unwrap(), b"newer-checkpoint");
-        assert!(!old_tmp.exists(), "the stale temp file is discarded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

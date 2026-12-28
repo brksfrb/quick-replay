@@ -7,6 +7,7 @@ mod clock;
 mod convert;
 mod duplication;
 pub(crate) mod encoder;
+mod frame_pool;
 mod gpu;
 mod mf;
 mod screen;
@@ -21,7 +22,7 @@ use crate::safety::{self, Encoding};
 use buffer::{Clip, ReplayBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -36,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 #[derive(Clone)]
 pub struct Packet {
     pub time: i64,
-    pub data: Arc<[u8]>,
+    pub data: Arc<Vec<u8>>,
     pub key: bool,
 }
 
@@ -154,9 +155,6 @@ pub struct Shared {
     video_dir: PathBuf,
     /// Save and recorder threads still writing files; shutdown waits for them.
     writers: Mutex<Vec<JoinHandle<()>>>,
-    checkpoint_busy: AtomicBool,
-    /// Timestamp of the newest frame already copied into the crash checkpoint.
-    checkpoint_newest: AtomicI64,
     /// Format-change segments kept until each write has succeeded. Oldest first.
     unsaved: Mutex<VecDeque<UnsavedBuffer>>,
 }
@@ -172,6 +170,45 @@ pub struct PreservedReplay {
     clock: clock::Clock,
     /// Frames removed from the live buffer whose files are not on disk yet.
     unsaved: VecDeque<UnsavedBuffer>,
+    /// What a crash between two pipelines writes out. Dropped with this value.
+    _crash: Option<Arc<CrashClip>>,
+}
+
+/// A buffer snapshot the crash save can still write while no pipeline is running.
+struct CrashClip {
+    clip: Clip,
+    format: Arc<VideoFormat>,
+    audio: Option<Arc<Vec<u8>>>,
+}
+
+/// A crash this soon after the buffer started leaves nothing worth a file.
+const CRASH_SAVE_MIN_SECONDS: f64 = 1.0;
+/// The thread that crashed may hold the lock; the crash save doesn't wait longer than this.
+const CRASH_LOCK_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Writes `clip` where the next start looks for crash checkpoints. Runs while the process is
+/// crashing, so it is called at most once and never replaces a checkpoint that is still there.
+fn write_crash_clip(clip: &Clip, format: &VideoFormat, audio: Option<&[u8]>) {
+    let seconds = clip_seconds(clip);
+    if seconds < CRASH_SAVE_MIN_SECONDS {
+        return;
+    }
+    let live = paths::checkpoint_path();
+    let dest = if live.is_file() {
+        paths::unique_path(&paths::data_dir(), &format!("replay-pending {}", local_stamp()))
+    } else {
+        live
+    };
+    let part = crate::persist::temp_path(&dest);
+    let written =
+        writer::write_clip_to(&part, clip, format, audio).and_then(|_| crate::persist::replace_file(&part, &dest));
+    match written {
+        Ok(()) => log::warn!("crash: saved {seconds:.1}s of replay buffer to {}", dest.display()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&part);
+            log::error!("crash: could not save the replay buffer: {err}");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -225,6 +262,13 @@ impl Shared {
         let Some(clip) = lock(&self.buffer).as_mut().and_then(ReplayBuffer::take_clip) else {
             return;
         };
+        if !crate::crash_save::enabled() {
+            log::info!(
+                "the encoder was replaced and \"Recover replays\" is off; dropped {} buffered replay frames",
+                clip.video.len()
+            );
+            return;
+        }
         let path = paths::unique_path(&self.video_dir, &format!("Recovered replay {}", local_stamp()));
         let frames = clip.video.len();
         log::warn!("encoder parameters changed; saving {frames} replay frames to {}", path.display());
@@ -267,6 +311,17 @@ impl Shared {
                     return;
                 }
             }
+        }
+    }
+
+    /// The crash save: whatever is buffered right now, without waiting on a lock for long.
+    fn save_for_crash(&self) {
+        use crate::crash_save::lock_within;
+        let clip = lock_within(&self.buffer, CRASH_LOCK_LIMIT)
+            .and_then(|buffer| buffer.as_ref().and_then(ReplayBuffer::clip_all));
+        let format = lock_within(&self.video_format, CRASH_LOCK_LIMIT).and_then(|format| format.clone());
+        if let Some((clip, format)) = clip.zip(format) {
+            write_crash_clip(&clip, &format, self.audio_entry.as_deref().map(Vec::as_slice));
         }
     }
 
@@ -413,8 +468,6 @@ impl Pipeline {
             clock,
             video_dir: paths::video_dir(config),
             writers: Mutex::new(Vec::new()),
-            checkpoint_busy: AtomicBool::new(false),
-            checkpoint_newest: AtomicI64::new(i64::MIN),
             unsaved: Mutex::new(preserved.map(|p| p.unsaved.clone()).unwrap_or_default()),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -440,6 +493,13 @@ impl Pipeline {
         let info =
             CaptureInfo { width: video.width, height: video.height, codec: video.codec, encoder: video.encoder, audio };
         shared.flush_unsaved();
+        // From here on a crash writes this pipeline's buffer (see `crash_save`).
+        let live = Arc::downgrade(&shared);
+        crate::crash_save::set_source(Arc::new(move || {
+            if let Some(shared) = live.upgrade() {
+                shared.save_for_crash();
+            }
+        }));
         Ok(Pipeline { shared, stop, threads, info })
     }
 
@@ -494,71 +554,6 @@ impl Pipeline {
         self.shared.heartbeat_ms.load(Ordering::Relaxed)
     }
 
-    /// Writes the current buffer over `path` on a background thread. Skipped when one is already running.
-    /// `cancel` is set on a normal quit so the file isn't published after the user asked to stop.
-    pub fn checkpoint(&self, path: PathBuf, cancel: &Arc<AtomicBool>) -> bool {
-        if self.shared.checkpoint_busy.swap(true, Ordering::Relaxed) {
-            return false;
-        }
-        let clip = lock(&self.shared.buffer).as_ref().and_then(ReplayBuffer::clip_all);
-        let format = lock(&self.shared.video_format).clone();
-        let Some((clip, format)) = clip.zip(format) else {
-            self.shared.checkpoint_busy.store(false, Ordering::Relaxed);
-            return false;
-        };
-        let newest = clip.video.last().map(|p| p.time).unwrap_or(0);
-        if self.shared.checkpoint_newest.swap(newest, Ordering::Relaxed) == newest {
-            self.shared.checkpoint_busy.store(false, Ordering::Relaxed);
-            return false;
-        }
-        let audio = self.shared.audio_entry.clone();
-        let shared = Arc::clone(&self.shared);
-        let cancel = Arc::clone(cancel);
-        let ticket = crate::persist::begin_checkpoint();
-        let part = crate::persist::checkpoint_temp(ticket, &path);
-        let spawned = std::thread::Builder::new().name("checkpoint".into()).spawn(move || {
-            let publish = !cancel.load(Ordering::Relaxed);
-            if publish {
-                match writer::write_clip_to(&part, &clip, &format, audio.as_deref().map(Vec::as_slice)) {
-                    Ok(_) => match crate::persist::publish_checkpoint(ticket, &part, &path) {
-                        Ok(true) => {}
-                        Ok(false) => log::info!("dropped a stale replay checkpoint"),
-                        Err(err) => {
-                            log::warn!("replay checkpoint failed: {err}");
-                            let _ = shared.checkpoint_newest.compare_exchange(
-                                newest,
-                                i64::MIN,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        log::warn!("replay checkpoint failed: {err}");
-                        let _ = std::fs::remove_file(&part);
-                        let _ = shared.checkpoint_newest.compare_exchange(
-                            newest,
-                            i64::MIN,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
-                    }
-                }
-            } else {
-                let _ = std::fs::remove_file(&part);
-            }
-            if cancel.load(Ordering::Relaxed) {
-                let _ = std::fs::remove_file(&path);
-            }
-            shared.checkpoint_busy.store(false, Ordering::Relaxed);
-        });
-        if spawned.is_err() {
-            self.shared.checkpoint_busy.store(false, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
-
     /// Stops the capture threads (bounded wait) and returns the replay buffer so the next
     /// pipeline can keep it. A thread that doesn't come back is left to release its own encoder.
     pub fn stop_and_take(mut self) -> Option<PreservedReplay> {
@@ -570,13 +565,23 @@ impl Pipeline {
         if buffer.as_ref().is_none_or(ReplayBuffer::is_empty) && unsaved.is_empty() {
             return None;
         }
-        Some(PreservedReplay {
-            buffer: buffer.unwrap_or_else(|| ReplayBuffer::new(30)),
-            format: lock(&self.shared.video_format).clone(),
-            audio_entry: self.shared.audio_entry.clone(),
-            clock: self.shared.clock,
-            unsaved,
-        })
+        let buffer = buffer.unwrap_or_else(|| ReplayBuffer::new(30));
+        let format = lock(&self.shared.video_format).clone();
+        let audio_entry = self.shared.audio_entry.clone();
+        // Until the next pipeline registers itself, a crash writes this snapshot.
+        let crash = buffer
+            .clip_all()
+            .zip(format.clone())
+            .map(|(clip, format)| Arc::new(CrashClip { clip, format, audio: audio_entry.clone() }));
+        if let Some(crash) = &crash {
+            let kept = Arc::downgrade(crash);
+            crate::crash_save::set_source(Arc::new(move || {
+                if let Some(kept) = kept.upgrade() {
+                    write_crash_clip(&kept.clip, &kept.format, kept.audio.as_deref().map(Vec::as_slice));
+                }
+            }));
+        }
+        Some(PreservedReplay { buffer, format, audio_entry, clock: self.shared.clock, unsaved, _crash: crash })
     }
 
     fn finish(&mut self, timeout: std::time::Duration) {

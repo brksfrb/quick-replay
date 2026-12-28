@@ -38,6 +38,9 @@ pub struct General {
     pub auto_update: bool,
     /// Start again if the process is killed by a crash.
     pub restart_on_crash: bool,
+    /// Write the replay buffer to a "Recovered replay" file when QuickReplay crashes or the
+    /// capture has to start over with a different format. Off: that buffer is simply dropped.
+    pub recover_replays: bool,
     /// Open the window maximized instead of centered.
     pub open_maximized: bool,
     /// One folder per game or app inside the video folder.
@@ -53,6 +56,7 @@ impl Default for General {
             name_after_app: true,
             auto_update: true,
             restart_on_crash: true,
+            recover_replays: false,
             open_maximized: false,
             organize_by_app: true,
         }
@@ -441,6 +445,7 @@ mod tests {
         assert_eq!(config.video.fps, 30);
         assert_eq!(config.replay, Replay::default());
         assert!(config.general.restart_on_crash);
+        assert!(!config.general.recover_replays, "recovery files are opt-in");
     }
 
     #[test]

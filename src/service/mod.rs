@@ -17,9 +17,7 @@ use crate::{install, paths};
 use overlay::{Glyph, Overlay, Placement, Toast};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tray::{MenuItem, Tray, WM_TRAY};
 use windows::core::PCWSTR;
@@ -57,8 +55,9 @@ const TIMER_WATCHDOG: usize = 8;
 const TIMER_CHECKPOINT: usize = 9;
 /// How often the service checks that the capture thread is still making progress.
 const WATCHDOG_TICK_MS: u32 = 2_000;
-/// How often the in-memory replay buffer is copied to disk so a process crash can still be saved.
-const CHECKPOINT_MS: u32 = 20_000;
+/// How often a crash checkpoint that couldn't be moved into the video folder is tried again.
+/// (The buffer itself is only written when the process crashes, see `crash_save`.)
+const CHECKPOINT_MS: u32 = 60_000;
 /// After waking from sleep, give the display and GPU time to come back before capturing again.
 const RESUME_DELAY_MS: u32 = 5_000;
 /// First update check a minute after start (not during login rush), then every 6 hours.
@@ -137,8 +136,6 @@ struct Service {
     restart_delay_secs: u32,
     /// Replay buffer taken from the pipeline that just stopped, waiting for the next start.
     preserved: Option<PreservedReplay>,
-    /// Set on quit so an in-flight checkpoint doesn't publish a file after a normal exit.
-    checkpoint_cancel: Arc<AtomicBool>,
     /// The rolling checkpoint path still holds crash evidence we could not move aside.
     checkpoint_blocked: bool,
     taskbar_created: u32,
@@ -657,6 +654,7 @@ impl Service {
     fn reload_config(&mut self) {
         let new = Config::load(&paths::config_path());
         let capture_changed = self.config.capture_differs(&new);
+        crate::crash_save::set_enabled(new.general.recover_replays);
         let replay_toggled = self.config.replay.enabled != new.replay.enabled;
         self.config = new;
         install::sync_autostart(self.config.general.start_with_windows);
@@ -843,6 +841,8 @@ impl Service {
         self.update_tray();
     }
 
+    /// Retries publishing recovery files that could not be moved into the video folder earlier.
+    /// Nothing new is written here; files only exist after a crash save or an older version.
     fn checkpoint_buffer(&mut self) {
         for path in files::retry_pending_checkpoints(&self.config) {
             self.notify_video("Replay recovered", "Saved before QuickReplay stopped", &path);
@@ -850,13 +850,6 @@ impl Service {
         if self.checkpoint_blocked {
             let _ = files::publish_checkpoint(&self.config);
             self.checkpoint_blocked = files::live_checkpoint_blocked();
-            if self.checkpoint_blocked {
-                log::warn!("not writing a new checkpoint over the unpublished crash file");
-                return;
-            }
-        }
-        if let Some(pipeline) = &self.pipeline {
-            pipeline.checkpoint(paths::checkpoint_path(), &self.checkpoint_cancel);
         }
     }
 
@@ -914,9 +907,8 @@ impl Service {
                 pipeline.stop_recording();
             }
         }
-        // A normal quit doesn't need the rolling checkpoint. A file we could not publish is
-        // unrecovered evidence: leave it so the next start can park and retry it.
-        self.checkpoint_cancel.store(true, Ordering::Relaxed);
+        // A normal quit leaves no checkpoint. A file we could not publish is unrecovered
+        // evidence: leave it so the next start can park and retry it.
         self.stop_pipeline();
         self.preserved = None;
         if safety::keep_blocked_checkpoint(self.checkpoint_blocked) {
@@ -1120,6 +1112,7 @@ pub fn run(mode: StartMode) {
     let updates_enabled = !paths::is_dev_build() && !paths::is_isolated();
     let pending_update = if updates_enabled { update::pending() } else { None };
     let config = load_config();
+    crate::crash_save::set_enabled(config.general.recover_replays);
     let mut update_failed = mode.update_failed;
     if !mode.update_failed && apply_on_restart(config.general.auto_update, false) {
         if let Some(pending) = &pending_update {
@@ -1227,7 +1220,6 @@ pub fn run(mode: StartMode) {
         failure: None,
         restart_delay_secs: 0,
         preserved: None,
-        checkpoint_cancel: Arc::new(AtomicBool::new(false)),
         checkpoint_blocked: false,
         taskbar_created,
         gui_shutdown,
@@ -1254,6 +1246,9 @@ pub fn run(mode: StartMode) {
             unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, FIRST_UPDATE_MS, None) };
             unsafe { SetTimer(Some(hwnd), TIMER_WATCHDOG, WATCHDOG_TICK_MS, None) };
             unsafe { SetTimer(Some(hwnd), TIMER_CHECKPOINT, CHECKPOINT_MS, None) };
+            // Recovery files already on disk (a crash save, or an older version's checkpoint) are
+            // published even when "Recover replays" is off: the setting stops new ones, it never
+            // deletes a replay that was already saved.
             for path in files::publish_checkpoint(&s.config) {
                 s.notify_video("Replay recovered", "Saved before QuickReplay stopped", &path);
             }

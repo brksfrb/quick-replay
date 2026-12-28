@@ -1,6 +1,7 @@
 //! Debug builds only: lets the window screenshot itself for UI checks without a visible desktop.
 //! `QUICKREPLAY_SHOT=out.png` saves the window after a short delay and closes it;
-//! `QUICKREPLAY_PAGE=settings` or `QUICKREPLAY_PAGE=player:<file.mp4>` picks the page.
+//! `QUICKREPLAY_PAGE=settings` or `QUICKREPLAY_PAGE=player:<file.mp4>` picks the page;
+//! `QUICKREPLAY_SCROLL=<pixels>` scrolls the library that far down.
 
 use eframe::egui::{self, Event, ViewportCommand};
 use std::path::PathBuf;
@@ -24,6 +25,10 @@ impl DevShot {
 
     pub fn page() -> Option<String> {
         std::env::var("QUICKREPLAY_PAGE").ok()
+    }
+
+    pub fn scroll() -> Option<f32> {
+        std::env::var("QUICKREPLAY_SCROLL").ok()?.parse().ok()
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {

@@ -39,7 +39,7 @@ const WINDOWED_FPS: i64 = 30;
 /// Health check: nothing but black on the monitor while the user is around. (A still screen is
 /// normal and delivers no new pictures, so "no pictures" says nothing about a broken capture.)
 const BLACK_LIMIT: i64 = 20 * HNS_PER_SEC;
-const PROBE_EVERY: i64 = HNS_PER_SEC;
+const PROBE_EVERY: i64 = 2 * HNS_PER_SEC;
 /// A black picture only counts while the user is around (some input in the last 5 minutes).
 const PRESENT_WITHIN_MS: u32 = 5 * 60 * 1000;
 /// A restart for a black capture is a rare event; this keeps a legitimately black screen (a loading
@@ -57,6 +57,10 @@ const FULLSCREEN_CHECK: i64 = HNS_PER_SEC;
 const WGC_REOPEN_WINDOW: i64 = 10 * HNS_PER_SEC;
 /// A hardware encoder that has produced output this long counts as healthy.
 const HARDWARE_HEALTHY: i64 = 30 * HNS_PER_SEC;
+/// With nothing submitted and nothing owed, the encoder is only asked for news this often
+/// (an error event, e.g. a GPU reset) instead of on every tick. Each ask is two round trips
+/// to its driver thread, which on a still screen was most of what this thread did.
+const IDLE_ENCODER_CHECK: i64 = HNS_PER_SEC / 4;
 
 pub struct VideoInfo {
     pub width: u32,
@@ -116,6 +120,14 @@ impl Source {
         match self {
             Source::Wgc(c) => c.size(),
             Source::Duplication(c) => c.size(),
+        }
+    }
+
+    /// Limits how many pictures a second Windows prepares. Desktop Duplication has no such
+    /// limit; it is only used for fullscreen apps, which get the full rate anyway.
+    fn set_rate(&self, fps: u32) {
+        if let Source::Wgc(c) = self {
+            c.set_rate(fps);
         }
     }
 
@@ -181,11 +193,16 @@ impl Source {
 fn reopen(s: &mut State, backend: Backend) -> Result<(), String> {
     let (old_w, old_h) = s.capture.size();
     match (reopen_order(s.capture.backend(), backend), &mut s.capture) {
-        (ReopenOrder::ReleaseOldFirst, Source::Duplication(dd)) => dd.restart(&s.gpu).map_err(|e| e.to_string())?,
+        (ReopenOrder::ReleaseOldFirst, Source::Duplication(dd)) => {
+            s.converter.clear_source_views();
+            dd.restart(&s.gpu).map_err(|e| e.to_string())?;
+        }
         _ => {
-            let fresh = Source::open(&s.gpu, backend, s.monitor, s.cursor, s.fps).map_err(|e| e.to_string())?;
-            // Stop the old session's callback before its objects are freed.
+            let fresh = Source::open(&s.gpu, backend, s.monitor, s.cursor, s.rate).map_err(|e| e.to_string())?;
+            // Stop the old session's callback and release cached input views before freeing its surfaces.
             s.capture.shutdown();
+            s.converter.clear_source_views();
+            s.gpu.flush();
             s.capture = fresh;
         }
     }
@@ -219,6 +236,15 @@ fn log_recovery(note: RecoveryNote, detail: Option<&str>) {
     }
 }
 
+/// Pictures a second to ask the capture for when the windowed cap is on.
+fn capture_rate(fps: u32, full_rate: bool) -> u32 {
+    if full_rate {
+        fps
+    } else {
+        fps.min(WINDOWED_FPS as u32)
+    }
+}
+
 /// What is in front of the captured monitor. The OpenGL check opens the process, so it is only
 /// done for a fullscreen window and remembered per window.
 fn front_window(monitor: isize, opengl_cache: &mut (isize, bool)) -> Front {
@@ -248,6 +274,8 @@ struct State {
     cursor: bool,
     /// Cap non-fullscreen content at WINDOWED_FPS.
     windowed_cap: bool,
+    /// Pictures a second currently asked from the capture: `fps`, or WINDOWED_FPS while capped.
+    rate: u32,
     bitrate_kbps: u32,
     fast_preset: bool,
     /// Pictures not yet accepted by the current encoder. Survives a busy submit, a second stall,
@@ -269,6 +297,7 @@ impl Drop for State {
             );
         }
         self.capture.shutdown();
+        super::frame_pool::clear();
         self.gpu.flush();
     }
 }
@@ -307,6 +336,7 @@ fn init(settings: &config::Video) -> Result<State, String> {
         monitor: monitor.handle,
         cursor: settings.capture_cursor,
         windowed_cap,
+        rate: fps,
         bitrate_kbps,
         fast_preset,
         recovery: VecDeque::new(),
@@ -697,6 +727,15 @@ fn publish_shutdown_tail(s: &mut State, shared: &Shared, parser: &mut LiveParser
     }
 }
 
+/// The tick after `tick`; after falling too far behind `now_tick`, skips ahead instead of catching up.
+fn next_tick(tick: i64, now_tick: i64) -> i64 {
+    if now_tick > tick + 1 + MAX_LAG_FRAMES {
+        now_tick + 1
+    } else {
+        tick + 1
+    }
+}
+
 fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result<(), String> {
     let timer = Timer::new();
     let interval = HNS_PER_SEC / i64::from(s.fps);
@@ -731,6 +770,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
     let mut recovery = DuplicationRecovery::default();
     let mut last_reopen_try = i64::MIN / 2;
     let mut wgc_reopened_at = i64::MIN / 2;
+    let mut last_encoder_check = i64::MIN / 2;
 
     let result = (|| {
         while !stop.load(Ordering::Relaxed) {
@@ -830,9 +870,21 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
 
             if target - last_fullscreen_check >= FULLSCREEN_CHECK {
                 last_fullscreen_check = target;
+                #[cfg(debug_assertions)]
+                crate::crash_save::test_crash_due(std::time::Duration::from_secs(
+                    ((target - started).max(0) / HNS_PER_SEC) as u64,
+                ));
                 let front = front_window(s.monitor, &mut opengl_cache);
                 if s.windowed_cap {
                     full_rate = front.fullscreen;
+                    // Not only encoded less often: Windows is asked for fewer pictures too, which
+                    // is what takes the load off its compositor.
+                    let rate = capture_rate(s.fps, full_rate);
+                    if rate != s.rate {
+                        log::info!("capture rate {} -> {rate} fps (fullscreen app in front: {full_rate})", s.rate);
+                        s.rate = rate;
+                        s.capture.set_rate(rate);
+                    }
                 }
                 if let Some(action) = watch.check(target, front, crate::win::input_idle_ms()) {
                     let (backend, reason) = match action {
@@ -876,24 +928,30 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
             let key_due = target - parser.last_key >= HNS_PER_SEC - interval / 2;
             let refresh_due = target - last_encoded >= HNS_PER_SEC - interval / 2;
             let wanted = dirty || refresh_due || pending_key;
+            if let Some(is_black) = s.converter.poll_black_probe(&s.gpu) {
+                if is_black {
+                    black_since.get_or_insert(target);
+                } else {
+                    black_since = None;
+                }
+            }
             if wanted && s.capture.has_frame() {
                 // Convert only frames that will actually be encoded.
                 let (gpu, converter) = (&s.gpu, &mut s.converter);
+                let probe_due = target - last_probe >= PROBE_EVERY && !converter.is_probe_pending();
                 s.capture
                     .take_frame(|texture, w, h| {
                         current = Some(converter.convert(gpu, texture, w, h)?);
                         current_submitted = false;
                         current_time = target;
+                        if probe_due {
+                            converter.start_black_probe(gpu, texture, w, h);
+                        }
                         Ok(())
                     })
                     .map_err(|e| format!("capture failed: {e}"))?;
-                if target - last_probe >= PROBE_EVERY {
+                if probe_due {
                     last_probe = target;
-                    if s.converter.looks_black(&s.gpu) {
-                        black_since.get_or_insert(target);
-                    } else {
-                        black_since = None;
-                    }
                 }
             }
             // A capture session that came back broken after sleep shows black or stops updating while
@@ -907,6 +965,12 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
             {
                 return Err(STALE.into());
             }
+            let submitting = wanted && current.is_some();
+            if !submitting && s.encoder.is_idle() && target - last_encoder_check < IDLE_ENCODER_CHECK {
+                tick = next_tick(tick, clock.now() / interval);
+                continue;
+            }
+            last_encoder_check = target;
             if let (Some(frame), true) = (&current, wanted) {
                 let force_key = pending_key || key_due;
                 let mut recovered = false;
@@ -956,25 +1020,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                 }
             }
 
-            let output = match s.encoder.take_output() {
-                Ok(frames) => frames,
-                Err(EncoderFault::Stalled) => {
-                    if let Err(err) = replace_stalled_encoder(
-                        &mut s,
-                        shared,
-                        &mut parser,
-                        current.as_ref(),
-                        current_submitted,
-                        current_time,
-                        interval,
-                    ) {
-                        log::error!("replay paused: {err}; {} frames still queued", s.recovery.len());
-                    }
-                    pending_key = true;
-                    Vec::new()
-                }
-                Err(err) => return Err(encoder_error(&mut s.encoder, format!("encoder failed: {err}"))),
-            };
+            let output = s.encoder.take_ready_output();
             publish_frames(&s.encoder, s.width, s.height, shared, &mut parser, output)?;
 
             if !parser.format_known && target - parser.format_since > STALL_LIMIT {
@@ -985,14 +1031,147 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                 hardware_ok = true;
             }
 
-            tick += 1;
-            let now_tick = clock.now() / interval;
-            if now_tick > tick + MAX_LAG_FRAMES {
-                tick = now_tick + 1;
-            }
+            tick = next_tick(tick, clock.now() / interval);
         }
         Ok(())
     })();
     publish_shutdown_tail(&mut s, shared, &mut parser);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capture_rate, init, next_tick, reopen, Backend, ComGuard, State, MAX_LAG_FRAMES, WINDOWED_FPS};
+    use std::time::{Duration, Instant};
+
+    fn knob(name: &str) -> Option<String> {
+        std::env::var(format!("QUICKREPLAY_SOAK_{name}")).ok()
+    }
+
+    /// Runs the capture (and the converter, unless switched off) for `time`, as the video loop
+    /// does between reopens.
+    fn pump(s: &mut State, time: Duration) -> u32 {
+        let convert = knob("CONVERT").as_deref() != Some("0");
+        let until = Instant::now() + time;
+        let mut arrivals = 0;
+        while Instant::now() < until {
+            arrivals += u32::from(s.capture.poll(&s.gpu).expect("poll").is_some());
+            let (gpu, converter) = (&s.gpu, &mut s.converter);
+            s.capture
+                .take_frame(
+                    |texture, w, h| if convert { converter.convert(gpu, texture, w, h).map(|_| ()) } else { Ok(()) },
+                )
+                .expect("convert");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        arrivals
+    }
+
+    /// (video memory Windows counts for this process in MB, open handles)
+    fn usage(s: &State) -> (u64, u32) {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{
+            IDXGIAdapter3, IDXGIDevice, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut handles = 0u32;
+        unsafe {
+            let adapter: IDXGIAdapter3 = s
+                .gpu
+                .device
+                .cast::<IDXGIDevice>()
+                .expect("dxgi")
+                .GetAdapter()
+                .expect("adapter")
+                .cast()
+                .expect("adapter3");
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).expect("video memory");
+            GetProcessHandleCount(GetCurrentProcess(), &mut handles).expect("handles");
+        }
+        if knob("BUDGET").is_some() {
+            eprintln!("budget {} MB, reservable {} MB", info.Budget >> 20, info.AvailableForReservation >> 20);
+        }
+        (info.CurrentUsage / (1024 * 1024), handles)
+    }
+
+    /// A game going in and out of fullscreen reopens the capture hundreds of times a day
+    /// (WGC -> Desktop Duplication -> WGC -> WGC). Prints the video memory after every 30 reopens.
+    /// Knobs (QUICKREPLAY_SOAK_*): REOPENS cycles, BACKENDS mix|wgc|dup, CONVERT=0, COPY=1, FLUSH=1, HOLD seconds,
+    /// FPS, CURSOR=0, START=dup, RATE (changed while running).
+    #[test]
+    #[ignore = "soak; needs a desktop session and a GPU"]
+    fn soak_capture_reopens() {
+        let _com = ComGuard::mta();
+        crate::capture::mf::startup();
+        let cycles: u32 = knob("REOPENS").and_then(|s| s.parse().ok()).unwrap_or(40);
+        let backends: &[Backend] = match knob("BACKENDS").as_deref() {
+            Some("wgc") => &[Backend::Wgc; 3],
+            Some("dup") => &[Backend::Duplication; 3],
+            _ => &[Backend::Duplication, Backend::Wgc, Backend::Wgc],
+        };
+        let defaults = crate::config::Video::default();
+        let settings = crate::config::Video {
+            fps: knob("FPS").and_then(|s| s.parse().ok()).unwrap_or(defaults.fps),
+            capture_cursor: knob("CURSOR").as_deref() != Some("0"),
+            ..defaults
+        };
+        let mut s = init(&settings).expect("capture");
+        if knob("START").as_deref() == Some("dup") {
+            reopen(&mut s, Backend::Duplication).expect("duplication");
+        }
+        let hold = Duration::from_secs(knob("HOLD").and_then(|s| s.parse().ok()).unwrap_or(4));
+        pump(&mut s, Duration::from_secs(3));
+        if knob("COPY").is_some() {
+            s.converter.copy_frames_first();
+        }
+        let arrivals = pump(&mut s, hold);
+        eprintln!("{} pictures/s at {} fps", arrivals / hold.as_secs().max(1) as u32, settings.fps);
+        // RATE: lower the rate of the running session, as the windowed cap does.
+        // ALTERNATE rounds of RATE and the full rate, with wall-clock times to line up outside measurements.
+        if let Some(rate) = knob("RATE").and_then(|s| s.parse().ok()) {
+            let unix_ms =
+                || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            for _ in 0..knob("ALTERNATE").and_then(|s| s.parse().ok()).unwrap_or(1u32) {
+                for fps in [rate, settings.fps] {
+                    s.capture.set_rate(fps);
+                    let from = unix_ms();
+                    let arrivals = pump(&mut s, hold);
+                    eprintln!("rate {fps} {from} {} {}", unix_ms(), arrivals / hold.as_secs().max(1) as u32);
+                }
+            }
+        }
+        let (base, base_handles) = usage(&s);
+        eprintln!("baseline {base} MB, {base_handles} handles");
+        for cycle in 1..=cycles {
+            for &backend in backends {
+                reopen(&mut s, backend).expect("reopen");
+                if knob("FLUSH").is_some() {
+                    s.gpu.flush();
+                }
+                pump(&mut s, Duration::from_millis(150));
+            }
+            if cycle % 10 == 0 {
+                let (now, handles) = usage(&s);
+                eprintln!("{} reopens: {now} MB, {handles} handles", cycle * 3);
+            }
+        }
+        pump(&mut s, hold);
+        let (end, handles) = usage(&s);
+        eprintln!("settled {end} MB ({:+} MB), {handles} handles", end as i64 - base as i64);
+    }
+
+    #[test]
+    fn capture_is_asked_for_fewer_pictures_outside_fullscreen() {
+        assert_eq!(capture_rate(144, true), 144);
+        assert_eq!(capture_rate(144, false), WINDOWED_FPS as u32);
+        assert_eq!(capture_rate(24, false), 24, "never raised above the configured rate");
+    }
+
+    #[test]
+    fn ticks_advance_one_at_a_time_until_too_far_behind() {
+        assert_eq!(next_tick(10, 10), 11);
+        assert_eq!(next_tick(10, 11 + MAX_LAG_FRAMES), 11, "a short hiccup is caught up frame by frame");
+        assert_eq!(next_tick(10, 12 + MAX_LAG_FRAMES), 13 + MAX_LAG_FRAMES, "a long one skips ahead");
+    }
 }

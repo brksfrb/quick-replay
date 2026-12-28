@@ -27,6 +27,10 @@ const BUFFER_HNS: i64 = 2_000_000;
 const LAG_FRAMES: i64 = 4_800;
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
 const RATE: i64 = aac::SAMPLE_RATE as i64;
+/// A capture timestamp further than this from the current time is a broken device clock, not a
+/// position. (Seen on a virtual audio endpoint: every packet stamped 199 s ahead, which padded
+/// the timeline with minutes of silence, all encoded at once, and left the audio out of sync.)
+const MAX_TIMESTAMP_SKEW: i64 = 2 * RATE;
 
 pub struct AudioSettings {
     pub system: bool,
@@ -78,6 +82,13 @@ struct Source {
     preferred: Option<String>,
     using_fallback: bool,
     default_unavailable: bool,
+    /// The device's bad timestamps were already logged.
+    skew_reported: bool,
+}
+
+/// Whether a packet stamped `position` can really have been captured around `now` (both in frames).
+fn plausible_position(position: i64, now: i64) -> bool {
+    (position - now).abs() <= MAX_TIMESTAMP_SKEW
 }
 
 fn frames_at(hns: i64) -> i64 {
@@ -122,6 +133,7 @@ impl Source {
             preferred: None,
             using_fallback: false,
             default_unavailable: false,
+            skew_reported: false,
         }
     }
 
@@ -179,7 +191,7 @@ impl Source {
         self.default_unavailable = result.is_err();
     }
 
-    fn read(&mut self, clock: &Clock) {
+    fn read(&mut self, clock: &Clock, now: i64) {
         let Some(device) = &self.device else { return };
         let result = (|| -> windows::core::Result<()> {
             loop {
@@ -191,11 +203,21 @@ impl Source {
                 unsafe { device.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))? };
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
                 let timed = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0;
-                let position = timed.then(|| frames_at(clock.qpc_to_pipeline(qpc)));
-                let count = frames as usize * CHANNELS;
+                let stamped = timed.then(|| frames_at(clock.qpc_to_pipeline(qpc)));
+                // An implausible stamp is ignored; the packet then simply follows the previous one.
+                let position = stamped.filter(|&position| plausible_position(position, now));
+                if let (Some(stamped), None, false) = (stamped, position, self.skew_reported) {
+                    self.skew_reported = true;
+                    log::warn!(
+                        "{} timestamps are {:.1} s away from the clock; ignoring them",
+                        self.kind.label(),
+                        (stamped - now) as f64 / RATE as f64
+                    );
+                }
                 if silent {
-                    self.timeline.place(position, &vec![0.0; count], 0.0);
+                    self.timeline.place_silence(position, frames as usize);
                 } else {
+                    let count = frames as usize * CHANNELS;
                     let samples = unsafe { std::slice::from_raw_parts(data as *const f32, count) };
                     self.timeline.place(position, samples, self.gain);
                 }
@@ -261,6 +283,7 @@ fn run(
     let mut mixed_to = start;
     let mut encoded_frames: i64 = 0;
     let mut mix = Vec::new();
+    let mut pcm = Vec::new();
     let mut last_device_check = None;
 
     while !stop.load(Ordering::Relaxed) {
@@ -278,7 +301,7 @@ fn run(
             }
         }
         for source in &mut sources {
-            source.read(&clock);
+            source.read(&clock, now);
             source.timeline.pad_to(now - LAG_FRAMES);
         }
         let ready = sources.iter().map(|s| s.timeline.end()).min().unwrap_or(mixed_to);
@@ -291,7 +314,8 @@ fn run(
         for source in &mut sources {
             source.timeline.take_into(frames, &mut mix);
         }
-        let pcm: Vec<i16> = mix.iter().map(|s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).collect();
+        pcm.clear();
+        pcm.extend(mix.iter().map(|s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16));
         let time = hns_at(mixed_to);
         mixed_to += frames as i64;
         match encoder.encode(&pcm, time) {
@@ -316,6 +340,16 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_far_from_now_are_not_positions() {
+        let now = 60 * RATE;
+        assert!(plausible_position(now, now));
+        assert!(plausible_position(now - RATE / 5, now), "a packet captured 200 ms ago");
+        assert!(plausible_position(now + RATE, now));
+        assert!(!plausible_position(now + 199 * RATE, now), "a device clock minutes ahead");
+        assert!(!plausible_position(now - 10 * RATE, now));
+    }
 
     #[test]
     fn frame_time_conversions_round_trip() {

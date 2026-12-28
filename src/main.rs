@@ -23,6 +23,8 @@ mod safety;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod crash_save;
+#[cfg(windows)]
 mod gui;
 #[cfg(windows)]
 mod install;
@@ -98,6 +100,7 @@ fn main() {
         supervisor::run(&args);
         return;
     }
+    crash_save::install();
     service::run(service::StartMode {
         open_window: !autostart,
         first_run: has("--installed"),

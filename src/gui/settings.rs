@@ -367,7 +367,7 @@ fn video_section(ui: &mut Ui, video: &mut Video, monitors: &[Monitor]) {
                 ui,
                 "Save GPU outside fullscreen apps",
                 "Off: everything gets the full frame rate. On: only games and fullscreen video do, the rest is \
-                 recorded at 30 fps, which halves the GPU work on the desktop.",
+                 captured at 30 fps. Turn it on if windowed games or the desktop stutter while recording.",
                 |ui| toggle(ui, &mut video.full_rate_only_fullscreen),
             );
         }
@@ -576,6 +576,12 @@ fn general_section(ui: &mut Ui, config: &mut Config, check_now: &CheckNow) -> Se
             "Restart after a crash",
             "Starts again on its own if QuickReplay is closed by a crash.",
             |ui| toggle(ui, &mut config.general.restart_on_crash),
+        );
+        setting_row(
+            ui,
+            "Recover replays",
+            "Saves the replay buffer as a \"Recovered replay\" video if QuickReplay crashes or the capture has to start over.",
+            |ui| toggle(ui, &mut config.general.recover_replays),
         );
         setting_row(ui, "Open the window maximized", "Otherwise it opens centered on the screen.", |ui| {
             toggle(ui, &mut config.general.open_maximized)

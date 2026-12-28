@@ -21,6 +21,12 @@ pub struct Clip {
 /// Keyframes come every second, so keep a little extra to always have a full-length clip.
 const SLACK_HNS: i64 = 2 * super::clock::HNS_PER_SEC;
 
+fn shrink_if_oversized<T>(queue: &mut VecDeque<T>) {
+    if queue.capacity() > queue.len().saturating_mul(4).saturating_add(256) {
+        queue.shrink_to_fit();
+    }
+}
+
 impl Clone for ReplayBuffer {
     fn clone(&self) -> Self {
         Self { video: self.video.clone(), audio: self.audio.clone(), keep_hns: self.keep_hns, bytes: self.bytes }
@@ -86,8 +92,18 @@ impl ReplayBuffer {
     }
 
     pub fn push_audio(&mut self, packet: Packet) {
+        let newest = packet.time;
         self.bytes += packet.data.len();
         self.audio.push_back(packet);
+        // Bound audio even while video is idle (static screen or monitor off).
+        let oldest_allowed =
+            self.video.front().map_or(newest - self.keep_hns, |v| v.time.max(newest - self.keep_hns - SLACK_HNS));
+        while self.audio.front().is_some_and(|p| p.time < oldest_allowed) {
+            if let Some(dropped) = self.audio.pop_front() {
+                self.bytes = self.bytes.saturating_sub(dropped.data.len());
+            }
+        }
+        shrink_if_oversized(&mut self.audio);
     }
 
     fn trim(&mut self) {
@@ -109,9 +125,11 @@ impl ReplayBuffer {
         let oldest_video = self.video.front().map_or(newest, |p| p.time);
         while self.audio.front().is_some_and(|p| p.time < oldest_video) {
             if let Some(packet) = self.audio.pop_front() {
-                self.bytes -= packet.data.len();
+                self.bytes = self.bytes.saturating_sub(packet.data.len());
             }
         }
+        shrink_if_oversized(&mut self.video);
+        shrink_if_oversized(&mut self.audio);
     }
 
     /// Every buffered packet, for a checkpoint or a format-change recovery.
@@ -195,5 +213,16 @@ mod tests {
         fill(&mut buffer, 30);
         let clip = buffer.clip(60).unwrap();
         assert_eq!(clip.video.len(), buffer.video.len());
+    }
+
+    #[test]
+    fn audio_is_trimmed_while_video_is_idle() {
+        let mut buffer = ReplayBuffer::new(5);
+        for t in 0..300 {
+            buffer.push_audio(packet(t, true));
+        }
+        let span = buffer.audio.back().unwrap().time - buffer.audio.front().unwrap().time;
+        assert!(span <= 5 * HNS_PER_SEC + SLACK_HNS + HNS_PER_SEC / 10, "span {span}");
+        assert_eq!(buffer.memory_bytes(), buffer.audio.len() * 10);
     }
 }

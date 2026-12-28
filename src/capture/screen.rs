@@ -36,6 +36,10 @@ pub struct ScreenCapture {
     stopped: bool,
 }
 
+fn update_interval(fps: u32) -> TimeSpan {
+    TimeSpan { Duration: super::clock::HNS_PER_SEC / i64::from(fps.max(1)) }
+}
+
 impl ScreenCapture {
     pub fn new(gpu: &Gpu, monitor: isize, cursor: bool, fps: u32) -> windows::core::Result<ScreenCapture> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -65,8 +69,7 @@ impl ScreenCapture {
         // Optional features from newer Windows builds; older ones just keep their defaults.
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         let _ = session.SetIsBorderRequired(false);
-        let interval = TimeSpan { Duration: super::clock::HNS_PER_SEC / i64::from(fps.max(1)) };
-        let _ = session.SetMinUpdateInterval(interval);
+        let _ = session.SetMinUpdateInterval(update_interval(fps));
         // Report which parts of the screen changed (Windows 11 24H2+), so tiny changes can be
         // encoded at a low frame rate.
         let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
@@ -115,6 +118,13 @@ impl ScreenCapture {
 
     pub fn size(&self) -> (u32, u32) {
         (self.pool_size.Width as u32, self.pool_size.Height as u32)
+    }
+
+    /// Asks Windows for at most `fps` pictures a second from now on (Windows 11 24H2+; older
+    /// builds keep delivering every one). Each delivered picture is work for the compositor
+    /// (dwm.exe), whether it gets encoded or not, so this is what a lower frame rate saves.
+    pub fn set_rate(&self, fps: u32) {
+        let _ = self.session.SetMinUpdateInterval(update_interval(fps));
     }
 
     /// The monitor was disconnected or the capture was stopped by the system.

@@ -24,6 +24,8 @@ pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     pub luid: LUID,
+    /// PCI vendor of the adapter (0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel).
+    pub vendor: u32,
     pub manager: IMFDXGIDeviceManager,
     pub winrt: IDirect3DDevice,
 }
@@ -46,6 +48,7 @@ impl Gpu {
             device: self.device.clone(),
             context: self.context.clone(),
             luid: self.luid,
+            vendor: self.vendor,
             manager: self.manager.clone(),
             winrt: self.winrt.clone(),
         }
@@ -74,7 +77,8 @@ impl Gpu {
         let _ = unsafe { device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true) };
 
         let dxgi: IDXGIDevice = device.cast()?;
-        let luid = unsafe { dxgi.GetAdapter()?.GetDesc()?.AdapterLuid };
+        let adapter = unsafe { dxgi.GetAdapter()?.GetDesc()? };
+        let (luid, vendor) = (adapter.AdapterLuid, adapter.VendorId);
 
         let mut token = 0u32;
         let mut manager = None;
@@ -83,7 +87,7 @@ impl Gpu {
         unsafe { manager.ResetDevice(&device, token)? };
 
         let winrt = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        Ok(Gpu { device, context, luid, manager, winrt })
+        Ok(Gpu { device, context, luid, vendor, manager, winrt })
     }
 
     /// Submits queued GPU work so the device isn't destroyed with commands still in flight.
